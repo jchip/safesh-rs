@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, ConfigError, load_config, merge_configs};
+use crate::config::{
+    Config, ConfigError, get_project_config_dir, load_config_for_roots, merge_configs,
+};
 use crate::host::HostEnv;
 use crate::project::{
     FindProjectRootOptions, expand_git_workspace_roots, find_git_workspace_roots, find_project_root,
@@ -18,7 +20,7 @@ pub struct LoadedSession {
 }
 
 /// Port of TS `loadSessionConfig`. Session grants are keyed by the hook's `session_id` (D3).
-/// Project config files are read from `cwd`, as TS does.
+/// Project config files are read from `project_dir`, plus `cwd` when they differ.
 pub fn load_session_config(
     cwd: &Path,
     session_id: Option<&str>,
@@ -26,7 +28,11 @@ pub fn load_session_config(
 ) -> Result<LoadedSession, ConfigError> {
     let project_dir = find_project_root(cwd, FindProjectRootOptions::default(), host);
     let git_roots = expand_git_workspace_roots(&find_git_workspace_roots(cwd, host), host);
-    let loaded = load_config(cwd, None, host)?;
+    let loaded = if get_project_config_dir(cwd) == get_project_config_dir(&project_dir) {
+        load_config_for_roots(&[&project_dir], host)?
+    } else {
+        load_config_for_roots(&[&project_dir, cwd], host)?
+    };
     let overlay = Config {
         project_dir: Some(project_dir.to_string_lossy().into_owned()),
         workspace_roots: Some(git_roots),

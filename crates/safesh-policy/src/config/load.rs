@@ -130,41 +130,23 @@ fn ts_config_warning(dir: &Path, stem: &str) -> Option<String> {
     })
 }
 
-/// Load default, global, project and local config, merged in that order.
-///
-/// Project files live under `project_dir`, or `cwd` when it is `None`. Paths inside the
-/// config stay unexpanded. Validation errors fail the load; warnings are returned.
-pub fn load_config(
-    cwd: &Path,
-    project_dir: Option<&Path>,
-    env: &HostEnv,
-) -> Result<LoadedConfig, ConfigError> {
-    let mut warnings = Vec::new();
-    let mut config = default_config();
-
-    let global_dir = get_global_config_dir(env);
-    let project_root = project_dir.unwrap_or(cwd);
-    let project_dir = get_project_config_dir(project_root);
-
-    for (dir, stem) in [
-        (&global_dir, "config"),
-        (&project_dir, "config"),
-        (&project_dir, "config.local"),
-    ] {
-        warnings.extend(ts_config_warning(dir, stem));
+fn load_project_files(
+    project_root: &Path,
+    config: &mut Config,
+    warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let dir = get_project_config_dir(project_root);
+    for stem in ["config", "config.local"] {
+        warnings.extend(ts_config_warning(&dir, stem));
     }
 
-    for path in [
-        get_global_config_json_path(env),
-        get_project_config_json_path(project_root),
-    ] {
-        if let Some(loaded) = load_json_config(&path)? {
-            warnings.extend(extra_key_warnings(
-                &path.display().to_string(),
-                &loaded.extra,
-            ));
-            config = merge_configs(&config, &loaded);
-        }
+    let proj_path = get_project_config_json_path(project_root);
+    if let Some(loaded) = load_json_config(&proj_path)? {
+        warnings.extend(extra_key_warnings(
+            &proj_path.display().to_string(),
+            &loaded.extra,
+        ));
+        *config = merge_configs(config, &loaded);
     }
 
     // A broken local file only warns.
@@ -177,11 +159,37 @@ pub fn load_config(
             let (converted, more) = local.to_config(&label);
             warnings.extend(more);
             if let Some(converted) = converted {
-                config = merge_configs(&config, &converted);
+                *config = merge_configs(config, &converted);
             }
         }
         Ok(Some(Err(e))) | Err(e) => warnings.push(format!("failed to load local config: {e}")),
         Ok(None) => {}
+    }
+    Ok(())
+}
+
+/// Load default, global, and project/local configs across `project_roots`, merged in order.
+pub(crate) fn load_config_for_roots(
+    project_roots: &[&Path],
+    env: &HostEnv,
+) -> Result<LoadedConfig, ConfigError> {
+    let mut warnings = Vec::new();
+    let mut config = default_config();
+
+    let global_dir = get_global_config_dir(env);
+    warnings.extend(ts_config_warning(&global_dir, "config"));
+
+    let global_path = get_global_config_json_path(env);
+    if let Some(loaded) = load_json_config(&global_path)? {
+        warnings.extend(extra_key_warnings(
+            &global_path.display().to_string(),
+            &loaded.extra,
+        ));
+        config = merge_configs(&config, &loaded);
+    }
+
+    for root in project_roots {
+        load_project_files(root, &mut config, &mut warnings)?;
     }
 
     if let Some(dir) = config.workspace_dir.clone() {
@@ -194,4 +202,16 @@ pub fn load_config(
     }
     warnings.extend(validation.warnings);
     Ok(LoadedConfig { config, warnings })
+}
+
+/// Load default, global, project and local config, merged in that order.
+///
+/// Project files live under `project_dir`, or `cwd` when it is `None`. Paths inside the
+/// config stay unexpanded. Validation errors fail the load; warnings are returned.
+pub fn load_config(
+    cwd: &Path,
+    project_dir: Option<&Path>,
+    env: &HostEnv,
+) -> Result<LoadedConfig, ConfigError> {
+    load_config_for_roots(&[project_dir.unwrap_or(cwd)], env)
 }

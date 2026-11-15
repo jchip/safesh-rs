@@ -166,3 +166,79 @@ fn runtime_block_offers_retry_that_resumes() {
     assert!(f.exists());
     assert!(r.stdout.contains("after"));
 }
+
+fn hook_in(e: &Env, cwd: &std::path::Path, cmd: &str, session: &str) -> Hook {
+    let stdin = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": cmd},
+        "cwd": cwd,
+        "session_id": session,
+    })
+    .to_string();
+    e.hook_raw(&["hook", "claude"], &stdin)
+}
+
+#[test]
+fn retry_project_from_worktree_persists_to_project_and_applies_across_worktrees() {
+    let e = Env::new();
+    std::fs::create_dir_all(e.proj.join(".git/worktrees/wt1")).unwrap();
+    std::fs::create_dir_all(e.proj.join(".git/worktrees/wt2")).unwrap();
+    let wt1 = e.proj.join(".worktrees/wt1");
+    let wt2 = e.proj.join(".worktrees/wt2");
+    std::fs::create_dir_all(&wt1).unwrap();
+    std::fs::create_dir_all(&wt2).unwrap();
+    std::fs::write(
+        wt1.join(".git"),
+        format!("gitdir: {}\n", e.proj.join(".git/worktrees/wt1").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        wt2.join(".git"),
+        format!("gitdir: {}\n", e.proj.join(".git/worktrees/wt2").display()),
+    )
+    .unwrap();
+
+    let h = hook_in(&e, &wt1, "foobarbaz --version", "s1");
+    assert_ne!(h.decision(), "allow", "{}", h.stdout);
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=2"]);
+    let cfg = std::fs::read_to_string(e.proj.join(".config/safesh/config.local.json"))
+        .unwrap_or_else(|err| panic!("missing project config.local.json ({err}): {}", r.stderr));
+    assert!(cfg.contains("foobarbaz"), "{cfg}");
+    assert!(!wt1.join(".config/safesh/config.local.json").exists());
+    assert_eq!(
+        hook_in(&e, &wt2, "foobarbaz --version", "s1").decision(),
+        "allow"
+    );
+}
+
+#[test]
+fn retry_path_project_and_session_from_subdir_persist_to_project_root() {
+    let e = Env::new();
+    let sub = e.proj.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&e.outside).unwrap();
+
+    let f_sess = e.outside.join("sess.txt");
+    let cmd_sess = format!("echo x > {}", sh_word(&f_sess));
+    let h_sess = hook_in(&e, &sub, &cmd_sess, "s1");
+    let r_sess = e.run_safesh(&[
+        "retry-path",
+        &format!("--id={}", h_sess.pending_id()),
+        "--choice=w2",
+    ]);
+    assert_eq!(r_sess.code, 0, "{}", r_sess.stderr);
+    assert_eq!(hook_in(&e, &e.proj, &cmd_sess, "s1").decision(), "allow");
+    assert_ne!(hook_in(&e, &e.proj, &cmd_sess, "s2").decision(), "allow");
+
+    let f_proj = e.outside.join("proj.txt");
+    let cmd_proj = format!("echo y > {}", sh_word(&f_proj));
+    let h_proj = hook_in(&e, &sub, &cmd_proj, "s1");
+    let r_proj = e.run_safesh(&[
+        "retry-path",
+        &format!("--id={}", h_proj.pending_id()),
+        "--choice=w3",
+    ]);
+    assert_eq!(r_proj.code, 0, "{}", r_proj.stderr);
+    assert!(!sub.join(".config/safesh/config.local.json").exists());
+    assert_eq!(hook_in(&e, &e.proj, &cmd_proj, "s2").decision(), "allow");
+}

@@ -349,3 +349,36 @@ fn policy_files_are_not_writable_through_the_shell() {
         assert!(write_access(&p, &ok, &proj).is_allow(), "{}", ok.display());
     }
 }
+
+#[test]
+fn worktree_and_subdir_load_project_local_config() {
+    let f = fx_outside_repo();
+    let repo = f.root.join("repo");
+    fs_err::create_dir_all(repo.join(".git/worktrees/feat")).unwrap();
+    write(
+        &repo.join(".config/safesh/config.local.json"),
+        r#"{"allowedCommands":["projtool"]}"#,
+    );
+    let wt = repo.join(".worktrees/feat");
+    let wt_sub = wt.join("sub");
+    fs_err::create_dir_all(&wt_sub).unwrap();
+    write(
+        &wt.join(".git"),
+        &format!("gitdir: {}\n", repo.join(".git/worktrees/feat").display()),
+    );
+    write(
+        &wt_sub.join(".config/safesh/config.local.json"),
+        r#"{"allowedCommands":["subdirtool"]}"#,
+    );
+
+    let loaded = load_session_config(&wt_sub, None, &f.host).unwrap();
+    assert_eq!(loaded.project_dir, repo);
+    let run = loaded
+        .config
+        .permissions
+        .as_ref()
+        .and_then(|p| p.run.as_ref())
+        .unwrap();
+    assert!(run.iter().any(|c| c == "projtool"), "{run:?}");
+    assert!(run.iter().any(|c| c == "subdirtool"), "{run:?}");
+}

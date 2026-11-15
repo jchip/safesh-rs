@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use safesh_policy::config::{add_commands_to_config, add_paths_to_config, save_to_global_json};
 use safesh_policy::host::HostEnv;
+use safesh_policy::project::{FindProjectRootOptions, find_project_root};
 use safesh_policy::state::pending::{
     PathOperation, PendingKind, delete_pending, read_pending_command, read_pending_path,
 };
@@ -55,13 +56,14 @@ fn rerun(
 pub fn save_command_grant(
     host: &HostEnv,
     commands: &[String],
-    cwd: &Path,
     project: &Path,
     session: Option<&str>,
     scope: Scope,
 ) -> Result<Scope, String> {
     match (scope, session) {
-        (Scope::Project, _) => add_commands_to_config(commands, cwd).map_err(|e| e.to_string())?,
+        (Scope::Project, _) => {
+            add_commands_to_config(commands, project).map_err(|e| e.to_string())?;
+        }
         (Scope::Global, _) => save_to_global_json(host, commands).map_err(|e| e.to_string())?,
         (Scope::Session, Some(sid)) => {
             add_session_commands(host, commands, Some(project), sid).map_err(|e| e.to_string())?;
@@ -80,14 +82,16 @@ pub fn save_path_grant(
     host: &HostEnv,
     read: &[String],
     write: &[String],
-    cwd: &Path,
+    project: &Path,
     session: Option<&str>,
     scope: Scope,
 ) -> Result<Scope, String> {
     match (scope, session) {
-        (Scope::Project, _) => add_paths_to_config(read, write, cwd).map_err(|e| e.to_string())?,
+        (Scope::Project, _) => {
+            add_paths_to_config(read, write, project).map_err(|e| e.to_string())?;
+        }
         (Scope::Session, Some(sid)) => {
-            add_session_paths(host, read, write, Some(cwd), sid).map_err(|e| e.to_string())?;
+            add_session_paths(host, read, write, Some(project), sid).map_err(|e| e.to_string())?;
         }
         (Scope::Session, None) => {
             eprintln!("safesh: no session id; allowing once instead");
@@ -121,7 +125,7 @@ pub fn retry(id: &str, choice: &str) -> u8 {
         .as_ref()
         .map_or_else(|| cwd.clone(), PathBuf::from);
     let session = p.session_id.as_deref();
-    let saved = save_command_grant(&host, &p.commands, &cwd, &project, session, scope);
+    let saved = save_command_grant(&host, &p.commands, &project, session, scope);
     if let Err(e) = saved {
         return fail(&e);
     }
@@ -217,8 +221,9 @@ pub fn retry_path(id: &str, choice: &str) -> u8 {
     };
     let write: Vec<String> = if c.write { vec![target] } else { Vec::new() };
     let cwd = PathBuf::from(&p.cwd);
+    let project = find_project_root(&cwd, FindProjectRootOptions::default(), &host);
     let session = p.session_id.as_deref();
-    let saved = save_path_grant(&host, &read, &write, &cwd, session, c.scope);
+    let saved = save_path_grant(&host, &read, &write, &project, session, c.scope);
     if let Err(e) = saved {
         return fail(&e);
     }

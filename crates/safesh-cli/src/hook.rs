@@ -291,14 +291,7 @@ fn answered(
     let saved = match &ask.request {
         Request::Command { commands, .. } => {
             grant.commands.clone_from(commands);
-            save_command_grant(
-                host,
-                commands,
-                &ctx.base_cwd,
-                &ctx.project_dir,
-                session,
-                scope,
-            )
+            save_command_grant(host, commands, &ctx.project_dir, session, scope)
         }
         Request::Path { path, op, .. } => {
             let paths = vec![path.clone()];
@@ -311,7 +304,7 @@ fn answered(
                 host,
                 &grant.read,
                 &grant.write,
-                &ctx.base_cwd,
+                &ctx.project_dir,
                 session,
                 scope,
             )
