@@ -88,4 +88,17 @@ New in the Rust version: argv `rules`, prefix patterns with `allow`, `ask` or `d
 { "rules": [ { "match": ["git", "push", "--force*"], "action": "ask" } ] }
 ```
 
+### Workspace roots
+
+A workspace root is a dir the agent can treat as its own. The git checkout that holds the cwd is always a root. Add more with `workspaceRoots`:
+
+```json
+{ "workspaceRoots": ["~/dev", "~/workspace"] }
+```
+
+- Under a root, any executable file runs without asking, such as `./mvnw` or `../other-repo/scripts/build.sh`. This is `allowProjectCommands`. It defaults to on when the agent passes a session id, which the hooks always do. Set it to `false` to turn it off.
+- Reads and writes anywhere under a root are also allowed. Set `blockProjectDirWrite` to `true` to deny writes there.
+- `~` is expanded. Lists from all config files are merged.
+- A project script with a `sh` or `bash` `#!` line runs inside safesh, so each command it calls is still checked.
+
 State lives in `/tmp/safesh` (override with `SAFESH_STATE_DIR`).
