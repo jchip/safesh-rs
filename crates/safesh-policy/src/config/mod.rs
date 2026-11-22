@@ -22,6 +22,6 @@ pub use persist::{
 };
 pub use types::{
     AllowedCommand, ApprovalConfig, Config, DROPPED_KEYS, EnvConfig, KNOWN_APPROVAL_CHANNELS,
-    LocalConfig, LocalPermissions, NetPermission, PermissionsConfig, ResolvedApproval,
+    LocalConfig, LocalPermissions, NetPermission, PermissionsConfig, ResolvedApproval, Sound,
 };
 pub use validate::{ConfigValidation, validate_config};

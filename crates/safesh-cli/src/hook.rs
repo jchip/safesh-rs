@@ -246,7 +246,13 @@ fn ask_user(ctx: &Context, ask: &Ask, budget: Duration) -> Option<Choice> {
             "budget_sec": budget.as_secs(),
         }),
     );
-    let choice = approval::ask_user(&ctx.approval.channels, &env, &prompt, timing);
+    let choice = approval::ask_user(
+        &ctx.approval.channels,
+        &env,
+        &prompt,
+        timing,
+        &ctx.approval.sound,
+    );
     trace::event(
         "approval.end",
         json!({ "pending": ask.pending_id, "choice": choice.map(Choice::label) }),

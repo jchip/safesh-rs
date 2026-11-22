@@ -70,6 +70,24 @@ pub struct ApprovalConfig {
     pub timeout_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_timeout_sec: Option<u64>,
+    /// Chime when a prompt shows. Unset means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<Sound>,
+}
+
+/// `approval.sound`: `true` plays the platform's default sound, `false` none, and a string
+/// plays that sound file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Sound {
+    On(bool),
+    File(String),
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self::On(true)
+    }
 }
 
 /// [`ApprovalConfig`] with defaults filled in.
@@ -78,6 +96,7 @@ pub struct ResolvedApproval {
     pub channels: Vec<String>,
     pub timeout: Duration,
     pub runtime_timeout: Duration,
+    pub sound: Sound,
 }
 
 impl ApprovalConfig {
@@ -100,6 +119,7 @@ impl ApprovalConfig {
                 cfg.runtime_timeout_sec
                     .unwrap_or(Self::DEFAULT_RUNTIME_TIMEOUT_SEC),
             ),
+            sound: cfg.sound.unwrap_or_default(),
         }
     }
 }
@@ -265,6 +285,7 @@ mod tests {
             ]),
             timeout_sec: Some(30),
             runtime_timeout_sec: Some(15),
+            sound: None,
         };
         let resolved = ApprovalConfig::resolved(Some(&cfg));
         assert_eq!(resolved.channels, vec!["toa", "tmux", "gui", "ask"]);

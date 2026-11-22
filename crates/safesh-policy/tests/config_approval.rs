@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use safesh_policy::config::{ApprovalConfig, Config, merge_configs, validate_config};
+use safesh_policy::config::{ApprovalConfig, Config, Sound, merge_configs, validate_config};
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|x| (*x).to_string()).collect()
@@ -33,6 +33,21 @@ fn approval_missing_block_gives_defaults() {
     assert_eq!(r.channels, s(&["toa", "ask", "tmux", "gui"]));
     assert_eq!(r.timeout, Duration::from_secs(300));
     assert_eq!(r.runtime_timeout, Duration::from_secs(45));
+    assert_eq!(r.sound, Sound::On(true));
+}
+
+#[test]
+fn approval_sound_takes_bool_or_file() {
+    let sound = |json: &str| {
+        let c: Config = serde_json::from_str(json).unwrap();
+        ApprovalConfig::resolved(c.approval.as_ref()).sound
+    };
+    assert_eq!(sound(r#"{"approval":{"sound":false}}"#), Sound::On(false));
+    assert_eq!(sound(r#"{"approval":{"sound":true}}"#), Sound::On(true));
+    assert_eq!(
+        sound(r#"{"approval":{"sound":"/x/ding.aiff"}}"#),
+        Sound::File("/x/ding.aiff".into())
+    );
 }
 
 #[test]
@@ -65,16 +80,19 @@ fn approval_merge_overrides_per_field() {
         channels: Some(s(&["ask", "tmux"])),
         timeout_sec: Some(30),
         runtime_timeout_sec: Some(20),
+        sound: Some(Sound::On(false)),
     });
     let over = with(ApprovalConfig {
         channels: Some(s(&["gui"])),
         timeout_sec: None,
         runtime_timeout_sec: Some(9),
+        sound: None,
     });
     let m = merge_configs(&base, &over).approval.unwrap();
     assert_eq!(m.channels, Some(s(&["gui"])));
     assert_eq!(m.timeout_sec, Some(30));
     assert_eq!(m.runtime_timeout_sec, Some(9));
+    assert_eq!(m.sound, Some(Sound::On(false)));
 }
 
 #[test]

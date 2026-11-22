@@ -54,6 +54,7 @@ fn merge_approval(base: &ApprovalConfig, over: &ApprovalConfig) -> ApprovalConfi
         channels: over.channels.clone().or_else(|| base.channels.clone()),
         timeout_sec: over.timeout_sec.or(base.timeout_sec),
         runtime_timeout_sec: over.runtime_timeout_sec.or(base.runtime_timeout_sec),
+        sound: over.sound.clone().or_else(|| base.sound.clone()),
     }
 }
 

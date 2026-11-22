@@ -4,6 +4,7 @@
 //! A channel either returns the user's choice or `None`. `None` means the caller falls back to
 //! the text menu. It never means allow.
 
+mod chime;
 mod files;
 mod gui;
 pub mod once;
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use safesh_policy::config::Sound;
 use safesh_policy::state::pending::PathOperation;
 use serde::{Deserialize, Serialize};
 
@@ -334,11 +336,17 @@ pub struct Timing {
 }
 
 /// Asks the first available channel in `order`. Prompts queue: each one is shown after the
-/// one before it is answered, in arrival order.
+/// one before it is answered, in arrival order. `sound` plays once, when the prompt first shows.
 #[must_use]
-pub fn ask_user(order: &[String], env: &Env, prompt: &Prompt, timing: Timing) -> Option<Choice> {
+pub fn ask_user(
+    order: &[String],
+    env: &Env,
+    prompt: &Prompt,
+    timing: Timing,
+    sound: &Sound,
+) -> Option<Choice> {
     let channels: Vec<Box<dyn Channel>> = order.iter().filter_map(|n| channel(n)).collect();
-    ask_with(&channels, env, prompt, timing)
+    ask_with(&channels, env, prompt, timing, sound)
 }
 
 /// Like `ask_user`, with the channels given. Tests pass fakes here.
@@ -348,6 +356,7 @@ pub fn ask_with(
     env: &Env,
     prompt: &Prompt,
     timing: Timing,
+    sound: &Sound,
 ) -> Option<Choice> {
     if env.var("SAFESH_APPROVAL") == Some("off") {
         return None;
@@ -358,6 +367,7 @@ pub fn ask_with(
     // and never take it, so several agents can have requests pending there at once.
     let mut turn: Option<files::Queue> = None;
     let mut modal_deadline: Option<Instant> = None;
+    let mut chimed = false;
     for ch in channels.iter().filter(|c| c.available(env)) {
         if Instant::now() >= timing.give_up_at {
             return None;
@@ -387,6 +397,10 @@ pub fn ask_with(
         };
         crate::trace::step(format!("waiting for the user via {name}"));
         crate::trace::event("approval.ask", serde_json::json!({ "channel": name }));
+        if !chimed {
+            chimed = true;
+            chime::play(env, sound);
+        }
         if let Some(choice) = ch.ask(env, prompt, deadline) {
             return Some(choice);
         }
@@ -419,7 +433,7 @@ pub fn cli_ask(
         request,
         tmux: tmux::location(&env),
     };
-    match ask_user(channels, &env, &prompt, timing) {
+    match ask_user(channels, &env, &prompt, timing, &Sound::default()) {
         Some(c) => println!("{c:?}"),
         None => println!("none"),
     }
@@ -491,7 +505,7 @@ mod order_tests {
             show: Duration::from_secs(5),
             give_up_at: Instant::now() + Duration::from_secs(10),
         };
-        let choice = ask_with(&channels, &env, &prompt, timing);
+        let choice = ask_with(&channels, &env, &prompt, timing, &Sound::default());
         let log = log.lock().unwrap().clone();
         (choice, log)
     }
@@ -517,5 +531,73 @@ mod order_tests {
         ]);
         assert_eq!(choice, Some(Choice::Session));
         assert_eq!(log, ["toa turn=false"]);
+    }
+
+    /// Asks a modal channel that gives no answer, then one that answers, with a fake `paplay`
+    /// that logs each sound file it gets. Returns the log after `wait`.
+    #[cfg(unix)]
+    fn chime_log(sound: &Sound, wait: Duration) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("played");
+        let player = dir.path().join("paplay");
+        std::fs::write(
+            &player,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Env {
+            state_dir: dir.path().to_path_buf(),
+            bin_dirs: vec![dir.path().to_path_buf()],
+            ..Env::default()
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = |name, answer| {
+            Box::new(Fake {
+                name,
+                modal: true,
+                answer,
+                log: Arc::clone(&calls),
+            }) as Box<dyn Channel>
+        };
+        let channels = [fake("tmux", None), fake("gui", Some(Choice::Once))];
+        let prompt = Prompt {
+            id: "chime-1".into(),
+            cwd: "/".into(),
+            request: Request::Command {
+                commands: vec!["ls".into()],
+                command: None,
+            },
+            tmux: None,
+        };
+        let timing = Timing {
+            show: Duration::from_secs(5),
+            give_up_at: Instant::now() + Duration::from_secs(10),
+        };
+        assert_eq!(
+            ask_with(&channels, &env, &prompt, timing, sound),
+            Some(Choice::Once)
+        );
+        let end = Instant::now() + wait;
+        while Instant::now() < end && !log.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Let a second, unwanted play land before reading.
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::read_to_string(&log).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chime_plays_once_per_prompt() {
+        let played = chime_log(&Sound::File("/x/ding.oga".into()), Duration::from_secs(5));
+        assert_eq!(played, "/x/ding.oga\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chime_off_plays_nothing() {
+        assert_eq!(chime_log(&Sound::On(false), Duration::ZERO), "");
     }
 }

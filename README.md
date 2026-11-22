@@ -101,4 +101,16 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 - `~` is expanded. Lists from all config files are merged.
 - A project script with a `sh` or `bash` `#!` line runs inside safesh, so each command it calls is still checked.
 
+### Approval sound
+
+safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialog or TOA). It plays once per prompt.
+
+```json
+{ "approval": { "sound": "/System/Library/Sounds/Ping.aiff" } }
+```
+
+- `true` (the default) plays `Glass.aiff` on macOS, through `afplay`. On Linux it plays the freedesktop `message-new-instant` sound, through `paplay`.
+- `false` turns it off. A string is an absolute path to a sound file.
+- No sound over SSH or on Windows. A prompt that Claude Code shows itself (the `ask` channel) is drawn by Claude Code, so safesh can't chime for it. Use a Claude Code `Notification` hook there.
+
 State lives in `/tmp/safesh` (override with `SAFESH_STATE_DIR`).
