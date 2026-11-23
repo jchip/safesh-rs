@@ -103,7 +103,7 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 
 ### Approval sound
 
-safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialog or TOA). It plays once per prompt.
+safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialog or TOA). It plays again every 5 seconds while the prompt waits, for up to 30 seconds. It stops when you answer.
 
 ```json
 { "approval": { "sound": "/System/Library/Sounds/Ping.aiff" } }

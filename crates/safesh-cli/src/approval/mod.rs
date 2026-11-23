@@ -336,7 +336,8 @@ pub struct Timing {
 }
 
 /// Asks the first available channel in `order`. Prompts queue: each one is shown after the
-/// one before it is answered, in arrival order. `sound` plays once, when the prompt first shows.
+/// one before it is answered, in arrival order. `sound` plays when the prompt first shows, then
+/// every 5 seconds for up to 30 seconds, until the call returns.
 #[must_use]
 pub fn ask_user(
     order: &[String],
@@ -367,7 +368,7 @@ pub fn ask_with(
     // and never take it, so several agents can have requests pending there at once.
     let mut turn: Option<files::Queue> = None;
     let mut modal_deadline: Option<Instant> = None;
-    let mut chimed = false;
+    let mut chime = None;
     for ch in channels.iter().filter(|c| c.available(env)) {
         if Instant::now() >= timing.give_up_at {
             return None;
@@ -397,9 +398,9 @@ pub fn ask_with(
         };
         crate::trace::step(format!("waiting for the user via {name}"));
         crate::trace::event("approval.ask", serde_json::json!({ "channel": name }));
-        if !chimed {
-            chimed = true;
-            chime::play(env, sound);
+        // One chime for the whole call, so a fallback channel does not start a second one.
+        if chime.is_none() {
+            chime = chime::start(env, sound);
         }
         if let Some(choice) = ch.ask(env, prompt, deadline) {
             return Some(choice);
@@ -590,7 +591,7 @@ mod order_tests {
 
     #[cfg(unix)]
     #[test]
-    fn chime_plays_once_per_prompt() {
+    fn chime_is_not_restarted_by_a_fallback_channel() {
         let played = chime_log(&Sound::File("/x/ding.oga".into()), Duration::from_secs(5));
         assert_eq!(played, "/x/ding.oga\n");
     }
