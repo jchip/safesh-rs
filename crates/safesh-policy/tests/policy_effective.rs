@@ -186,3 +186,31 @@ fn perm_root_cwd_not_in_default_read() {
     let e = effective_permissions(&Config::default(), Path::new("/"), &f.host);
     assert!(!has(&e.read, "/"));
 }
+
+#[test]
+fn include_home_in_default_read_false_omits_home_after_merge_with_defaults() {
+    use safesh_policy::config::{default_config, merge_configs};
+
+    let f = fx();
+    let cwd = f.root.join("project");
+    let home_file = f.host.home.join("notes.txt");
+    write(&home_file, "secret");
+
+    let user_off = Config {
+        include_home_in_default_read: Some(false),
+        ..Config::default()
+    };
+    let merged_off = merge_configs(&default_config(), &user_off);
+    let eff_off = effective_permissions(&merged_off, &cwd, &f.host);
+    let home_s = f.host.home.to_str().unwrap();
+    assert!(!has(&eff_off.read, home_s));
+    assert!(!has(&eff_off.read, "${HOME}"));
+    let p_off = policy(&merged_off, &cwd, &f.host);
+    assert_ask(&read(&p_off, &home_file, &cwd));
+
+    let merged_default = merge_configs(&default_config(), &Config::default());
+    let eff_default = effective_permissions(&merged_default, &cwd, &f.host);
+    assert!(has(&eff_default.read, home_s));
+    let p_default = policy(&merged_default, &cwd, &f.host);
+    assert_allow(&read(&p_default, &home_file, &cwd), &home_file);
+}

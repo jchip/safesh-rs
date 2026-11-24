@@ -53,12 +53,14 @@ fn sorted_union(existing: impl IntoIterator<Item = String>, add: &[String]) -> V
 pub fn save_to_local_json(project_dir: &Path, commands: &[String]) -> Result<(), ConfigError> {
     let path = get_local_json_config_path(project_dir);
     // A missing or broken file counts as empty.
-    let existing = read_optional(&path)
+    let mut existing = read_optional(&path)
         .ok()
         .flatten()
-        .and_then(|t| parse_json::<LocalConfig>(&path, &t).ok());
+        .and_then(|t| parse_json::<LocalConfig>(&path, &t).ok())
+        .unwrap_or_default();
     let current = existing
-        .and_then(|c| c.allowed_commands)
+        .allowed_commands
+        .take()
         .into_iter()
         .flatten()
         .filter_map(|c| match c {
@@ -72,7 +74,7 @@ pub fn save_to_local_json(project_dir: &Path, commands: &[String]) -> Result<(),
                 .map(AllowedCommand::Name)
                 .collect(),
         ),
-        ..LocalConfig::default()
+        ..existing
     };
     write_json_file(&path, &local)
 }

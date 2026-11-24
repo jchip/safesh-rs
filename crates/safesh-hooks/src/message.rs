@@ -31,10 +31,7 @@ DO NOT SHOW OR REPEAT OPTIONS. AFTER USER RESPONDS: safesh retry --id={pending_i
 /// r, w and rw, and the directory choice is the `d` suffix.
 #[must_use]
 pub fn path_blocked_message(path: &str, _write: bool, _is_dir: bool, pending_id: &str) -> String {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    let joined = parts.join("/");
-    let dir = if joined.is_empty() { "/" } else { &joined };
+    let dir = path.rfind(['/', '\\']).map_or("/", |pos| &path[..=pos]);
     format!(
         "[SAFESH] PATH BLOCKED: {path}
 
@@ -44,7 +41,7 @@ File only (add nothing):
   2. Allow for session (r2, w2, rw2)
   3. Always allow (r3, w3, rw3)
 
-Entire directory {dir}/ (add 'd'):
+Entire directory {dir} (add 'd'):
   1. Allow once (r1d, w1d, rw1d)
   2. Allow for session (r2d, w2d, rw2d)
   3. Always allow (r3d, w3d, rw3d)

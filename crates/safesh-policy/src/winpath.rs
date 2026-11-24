@@ -224,7 +224,7 @@ pub fn resolve(cwd: &str, path: &str, m: &Mounts) -> String {
     out
 }
 
-fn is_root(p: &str) -> bool {
+pub(crate) fn is_root(p: &str) -> bool {
     let (_, rooted, rest) = split_prefix(p);
     rooted && rest.is_empty()
 }

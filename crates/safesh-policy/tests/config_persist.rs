@@ -251,3 +251,19 @@ fn written_file_is_two_space_json_with_newline() {
     let text = fs_err::read_to_string(get_local_json_config_path(t.path())).unwrap();
     assert_eq!(text, "{\n  \"allowedCommands\": [\n    \"a\"\n  ]\n}\n");
 }
+
+#[test]
+fn save_local_preserves_permissions_and_extra() {
+    let t = TempDir::new().unwrap();
+    let p = get_local_json_config_path(t.path());
+    write(
+        &p,
+        r#"{"allowedCommands":["git"],"permissions":{"read":["/data"],"write":["/out"]},"customKey":42}"#,
+    );
+    save_to_local_json(t.path(), &s(&["cargo"])).unwrap();
+    let v = read(&p);
+    assert_eq!(v["allowedCommands"], json!(["cargo", "git"]));
+    assert_eq!(v["permissions"]["read"], json!(["/data"]));
+    assert_eq!(v["permissions"]["write"], json!(["/out"]));
+    assert_eq!(v["customKey"], json!(42));
+}

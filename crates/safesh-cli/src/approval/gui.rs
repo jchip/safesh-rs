@@ -58,7 +58,14 @@ impl Channel for Gui {
             Some(z) => zenity_cmd(&z, prompt),
             None => kdialog_cmd(&env.find_bin("kdialog")?, prompt),
         };
-        choice_from_label(&prompt.request, &proc::run(cmd, deadline)?)
+        let (status, out) = proc::run_status(cmd, deadline)?;
+        if status.success() {
+            choice_from_label(&prompt.request, &out)
+        } else if status.code() == Some(1) {
+            Some(Choice::Deny)
+        } else {
+            None
+        }
     }
 }
 
@@ -133,7 +140,7 @@ fn display_sockets(vars: &HashMap<String, String>) -> Vec<Socket> {
 /// Inside tmux our SSH vars can be stale. tmux copies `SSH_CONNECTION` from each attaching
 /// client into the session env (default `update-environment`), so ask tmux instead.
 /// Any tmux error keeps the env-var checks as the only signal.
-fn tmux_client_over_ssh(env: &Env) -> bool {
+pub(super) fn tmux_client_over_ssh(env: &Env) -> bool {
     let (Some(_), Some(tmux)) = (env.var("TMUX"), env.find_bin("tmux")) else {
         return false;
     };
@@ -737,5 +744,47 @@ mod tests {
         let fail = "#!/bin/sh\nexit 1\n";
         let e = env_with(true, &in_tmux, &[("osascript", ""), ("tmux", fail)]);
         assert!(Gui.available(&e.0));
+    }
+
+    #[test]
+    fn linux_cancel_maps_to_deny() {
+        let p = cmd_prompt("ls");
+        for bin in ["zenity", "kdialog"] {
+            let (e, _d) = env_with(false, &[("DISPLAY", ":0")], &[(bin, "#!/bin/sh\nexit 1\n")]);
+            assert_eq!(
+                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                Some(Choice::Deny),
+                "{bin} cancel"
+            );
+
+            let (e, _d) = env_with(false, &[("DISPLAY", ":0")], &[(bin, "#!/bin/sh\nexit 2\n")]);
+            assert_eq!(
+                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                None,
+                "{bin} error"
+            );
+
+            let (e, _d) = env_with(
+                false,
+                &[("DISPLAY", ":0")],
+                &[(bin, "#!/bin/sh\necho '1. Allow once'\n")],
+            );
+            assert_eq!(
+                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                Some(Choice::Once),
+                "{bin} allow"
+            );
+
+            let (e, _d) = env_with(
+                false,
+                &[("DISPLAY", ":0")],
+                &[(bin, "#!/bin/sh\nsleep 5\n")],
+            );
+            assert_eq!(
+                Gui.ask(&e, &p, Instant::now() + Duration::from_millis(80)),
+                None,
+                "{bin} timeout"
+            );
+        }
     }
 }

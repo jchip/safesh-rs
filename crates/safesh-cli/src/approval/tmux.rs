@@ -30,9 +30,9 @@ impl Channel for Tmux {
         let shown = proc::run(popup_cmd(&tmux, env, prompt, pane, deadline), deadline);
         if shown.is_none() {
             // Killing the tmux client leaves the popup up, so close it explicitly.
-            let _ = Command::new(&tmux)
-                .args(["display-popup", "-C", "-t", pane])
-                .status();
+            let mut close = Command::new(&tmux);
+            close.args(["display-popup", "-C", "-t", pane]);
+            let _ = proc::run(close, Instant::now() + Duration::from_secs(2));
         }
         files::take_answer(&env.state_dir, &prompt.id, &nonce)
     }
@@ -77,8 +77,8 @@ pub fn location(env: &Env) -> Option<String> {
     (!out.is_empty()).then(|| out.to_string())
 }
 
-/// `display-popup` came in tmux 3.2. Versions look like `3.4`, `3.3a`, `next-3.6` or
-/// `openbsd-7.4`.
+/// `display-popup -T` (popup title) came in tmux 3.3. Versions look like `3.4`, `3.3a`,
+/// `next-3.6` or `openbsd-7.4`.
 fn has_popup(version: &str) -> bool {
     let v = version.rsplit('-').next().unwrap_or(version);
     let mut parts = v.split('.');
@@ -87,7 +87,7 @@ fn has_popup(version: &str) -> bool {
         d.parse::<u32>().ok()
     };
     match (num(parts.next()), num(parts.next())) {
-        (Some(major), Some(minor)) => (major, minor) >= (3, 2),
+        (Some(major), Some(minor)) => (major, minor) >= (3, 3),
         _ => false,
     }
 }
@@ -147,10 +147,10 @@ mod tests {
 
     #[test]
     fn popup_versions() {
-        for v in ["3.2", "3.3a", "3.10", "4.0", "next-3.6", "openbsd-7.4"] {
+        for v in ["3.3", "3.3a", "3.10", "4.0", "next-3.6", "openbsd-7.4"] {
             assert!(has_popup(v), "{v}");
         }
-        for v in ["3.1", "3.1c", "2.9a", "next", "", "x.y"] {
+        for v in ["3.2", "3.2a", "3.1", "3.1c", "2.9a", "next", "", "x.y"] {
             assert!(!has_popup(v), "{v}");
         }
     }
@@ -173,10 +173,11 @@ mod tests {
     fn available_only_when_pane_is_attached() {
         let ok = |script: &str| Tmux.available(&env(script).0);
         assert!(ok("#!/bin/sh\necho 1 3.8\n"));
-        assert!(ok("#!/bin/sh\necho 2 3.2\n"));
+        assert!(ok("#!/bin/sh\necho 2 3.3\n"));
         // Detached session.
         assert!(!ok("#!/bin/sh\necho 0 3.8\n"));
-        // No display-popup before 3.2, and no version means unknown.
+        // No display-popup -T before 3.3, and no version means unknown.
+        assert!(!ok("#!/bin/sh\necho 1 3.2\n"));
         assert!(!ok("#!/bin/sh\necho 1 3.1c\n"));
         assert!(!ok("#!/bin/sh\necho 1\n"));
         // Pane gone: tmux errors.

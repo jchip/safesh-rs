@@ -8,11 +8,13 @@ pub(crate) fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !p.is_absolute() {
-                    out.push("..");
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -62,5 +64,20 @@ mod device_tests {
     #[cfg(unix)]
     fn backslash_is_a_name_char_on_unix() {
         assert!(!is_device("/dev\\null"));
+    }
+
+    #[test]
+    fn normalize_preserves_leading_parent_dirs() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            super::normalize(Path::new("../../a")),
+            PathBuf::from("../../a")
+        );
+        assert_eq!(
+            super::normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(super::normalize(Path::new("/../a")), PathBuf::from("/a"));
+        assert_eq!(super::normalize(Path::new("a/..")), PathBuf::from("."));
     }
 }

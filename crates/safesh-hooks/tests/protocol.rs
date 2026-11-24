@@ -113,8 +113,23 @@ fn path_blocked_text() {
     assert!(m.contains("Entire directory /a/b/ (add 'd'):"));
     assert!(m.ends_with("safesh retry-path --id=9-1 --choice=<user's choice>"));
     assert!(
-        path_blocked_message("/x", false, false, "i").contains("Entire directory // "),
+        path_blocked_message("/x", false, false, "i").contains("Entire directory / (add 'd'):"),
         "root parent"
+    );
+    assert!(
+        path_blocked_message(r"C:\Users\alice\file.txt", false, false, "i")
+            .contains(r"Entire directory C:\Users\alice\ (add 'd'):"),
+        "windows nested path"
+    );
+    assert!(
+        path_blocked_message(r"C:\file.txt", false, false, "i")
+            .contains(r"Entire directory C:\ (add 'd'):"),
+        "windows root path"
+    );
+    assert!(
+        path_blocked_message("C:/Users/alice/file.txt", false, false, "i")
+            .contains("Entire directory C:/Users/alice/ (add 'd'):"),
+        "windows forward-slash path"
     );
 }
 

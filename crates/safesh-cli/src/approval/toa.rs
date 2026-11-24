@@ -487,6 +487,46 @@ fn http_post(url: &str, token: &str, body: &str, timeout_secs: u64) -> Option<(u
     http_request("POST", url, token, body, timeout_secs)
 }
 
+/// Parses `http://host[:port][/path]`, including bracketed IPv6 literals like `[::1]:8080`.
+/// Returns `(host_header, connect_host, port, path)`.
+fn parse_http_url(url: &str) -> Option<(&str, &str, u16, &str)> {
+    let rest = url.strip_prefix("http://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let path = if path.is_empty() { "/" } else { path };
+
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ipv6 = &after_open[..close];
+        if ipv6.is_empty() {
+            return None;
+        }
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            return None;
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (host_port, 80)
+    };
+
+    Some((host_port, host, port, path))
+}
+
 fn http_request(
     method: &str,
     url: &str,
@@ -494,17 +534,7 @@ fn http_request(
     body: &str,
     timeout_secs: u64,
 ) -> Option<(u16, String)> {
-    let rest = url.strip_prefix("http://")?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let path = if path.is_empty() { "/" } else { path };
-
-    let (host, port) = match host_port.rfind(':') {
-        Some(idx) => (&host_port[..idx], host_port[idx + 1..].parse::<u16>().ok()?),
-        None => (host_port, 80),
-    };
+    let (host_port, host, port, path) = parse_http_url(url)?;
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
@@ -1737,5 +1767,43 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(choice, Some(Choice::Once));
+    }
+
+    #[test]
+    fn parse_http_url_handles_ipv6() {
+        assert_eq!(
+            parse_http_url("http://[::1]:8080/v1/approvals"),
+            Some(("[::1]:8080", "::1", 8080, "/v1/approvals"))
+        );
+        assert_eq!(
+            parse_http_url("http://[::1]/path"),
+            Some(("[::1]", "::1", 80, "/path"))
+        );
+        assert_eq!(
+            parse_http_url("http://[::1]"),
+            Some(("[::1]", "::1", 80, "/"))
+        );
+        assert_eq!(
+            parse_http_url("http://127.0.0.1:9000/a"),
+            Some(("127.0.0.1:9000", "127.0.0.1", 9000, "/a"))
+        );
+        assert_eq!(
+            parse_http_url("http://localhost"),
+            Some(("localhost", "localhost", 80, "/"))
+        );
+        for bad in [
+            "https://[::1]:8080/a",
+            "http://[::1/a",
+            "http://[]/a",
+            "http://[::1]bad/a",
+            "http://::1:8080/a",
+            "http://:8080/a",
+            "http://",
+        ] {
+            assert_eq!(parse_http_url(bad), None, "{bad}");
+        }
+        let (_, host, port, _) = parse_http_url("http://[::1]:8080/v1/approvals").unwrap();
+        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().unwrap().collect();
+        assert_eq!(addrs, ["[::1]:8080".parse().unwrap()]);
     }
 }

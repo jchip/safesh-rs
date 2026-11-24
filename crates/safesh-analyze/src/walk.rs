@@ -571,8 +571,8 @@ impl<'a> Walker<'a> {
                     raw_args.push(&w.value);
                 }
                 Item::AssignmentWord(a, w) => {
-                    argv.push(self.expand(&w.value, Mode::Assign));
-                    let v = self.assignment_value(a);
+                    let (word, v) = self.expand_assignment(a, &w.value);
+                    argv.push(word);
                     assigns.push((a, v));
                 }
                 Item::IoRedirect(r) => self.redirect(r),
@@ -599,23 +599,29 @@ impl<'a> Walker<'a> {
         Some(at)
     }
 
-    /// Value of an assignment as a string, or `None` when unknown. Walks substitutions.
-    fn assignment_value(&mut self, a: &ast::Assignment) -> Option<String> {
+    /// Expand an assignment once, returning both its argv word and its tracked variable value.
+    fn expand_assignment(&mut self, a: &ast::Assignment, raw: &str) -> (Word, Option<String>) {
         match &a.value {
             ast::AssignmentValue::Scalar(w) => {
-                let v = self.expand(&w.value, Mode::Assign);
-                if a.append || matches!(a.name, ast::AssignmentName::ArrayElementName(..)) {
-                    // Appending needs the old value. Keep it simple and only resolve plain sets.
-                    let Word::Known(new) = v else { return None };
-                    if matches!(a.name, ast::AssignmentName::ArrayElementName(..)) {
-                        return None;
+                if let ast::AssignmentName::ArrayElementName(_, idx) = &a.name {
+                    self.arith_text(idx);
+                }
+                let rhs = self.expand(&w.value, Mode::Assign);
+                let op = if a.append { "+=" } else { "=" };
+                let word = match (&a.name, &rhs) {
+                    (ast::AssignmentName::VariableName(name), Word::Known(s)) => {
+                        Word::Known(format!("{name}{op}{s}"))
                     }
-                    return self.var_value(assignment_name(a)).map(|old| old + &new);
-                }
-                match v {
-                    Word::Known(s) => Some(s),
-                    Word::Unknown(_) => None,
-                }
+                    _ => Word::Unknown(raw.to_string()),
+                };
+                let val = match (&a.name, rhs) {
+                    (ast::AssignmentName::VariableName(name), Word::Known(new)) if a.append => {
+                        self.var_value(name).map(|old| old + &new)
+                    }
+                    (ast::AssignmentName::VariableName(_), Word::Known(s)) => Some(s),
+                    _ => None,
+                };
+                (word, val)
             }
             ast::AssignmentValue::Array(items) => {
                 for (k, v) in items {
@@ -624,9 +630,14 @@ impl<'a> Walker<'a> {
                     }
                     self.expand(&v.value, Mode::Assign);
                 }
-                None
+                (Word::Unknown(raw.to_string()), None)
             }
         }
+    }
+
+    /// Value of an assignment as a string, or `None` when unknown. Walks substitutions.
+    fn assignment_value(&mut self, a: &ast::Assignment) -> Option<String> {
+        self.expand_assignment(a, "").1
     }
 
     fn set_var(&mut self, a: &ast::Assignment, v: Option<String>) {

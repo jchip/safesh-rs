@@ -128,9 +128,13 @@ pub fn is_path_within(path: &str, parent: &str) -> bool {
     if cfg!(windows) {
         return winpath::is_within(path, parent);
     }
-    path == parent
+    let trimmed = parent.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return parent.starts_with('/') && path.starts_with('/');
+    }
+    path == trimmed
         || path
-            .strip_prefix(parent)
+            .strip_prefix(trimmed)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 

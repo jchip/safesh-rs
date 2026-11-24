@@ -408,3 +408,15 @@ fn resolve_dotdot_past_root_and_private_tmp_fold() {
     );
     assert_eq!(r, Path::new("/tmp/nonexistent-safesh-x/f"));
 }
+
+#[test]
+#[cfg(unix)]
+fn within_root_and_trailing_slash() {
+    assert!(is_path_within("/etc/hosts", "/"));
+    assert!(is_path_within("/", "/"));
+    assert!(!is_path_within("relative", "/"));
+    assert!(is_path_within("/proj/a", "/proj/"));
+    assert!(is_path_within("/proj", "/proj/"));
+    assert!(!is_path_within("/proj2/a", "/proj/"));
+    assert!(!is_path_within("/etc/hosts", ""));
+}

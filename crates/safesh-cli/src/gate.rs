@@ -162,7 +162,9 @@ impl PolicyGate {
         let cwd = path.parent().unwrap_or(path);
         match self.ctx.policy.check_path(path, cwd, access) {
             Decision::Allow { .. } => Ok(()),
-            Decision::Ask { resolved, .. } => Err(self.block_path(&resolved, access, cwd)),
+            Decision::Ask { resolved, .. } => {
+                Err(self.block_path(&resolved, access, &self.ctx.base_cwd))
+            }
             d @ Decision::Deny { .. } => Err(messages::denied(
                 &path.to_string_lossy(),
                 &reason_text(&d).into_iter().collect::<Vec<_>>(),
@@ -209,5 +211,42 @@ impl Gate for PolicyGate {
             trace_denial("open.blocked", fields, m);
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safesh_policy::host::HostEnv;
+    use safesh_policy::state::pending::read_pending_path;
+
+    #[test]
+    fn decide_open_records_base_cwd_in_pending_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("secret.txt");
+        let mut host = HostEnv::from_process();
+        host.home = dir.path().join("home");
+        host.tmpdir = Some(dir.path().join("tmp"));
+        host.state_dir = dir.path().join("state");
+        let ctx = Context::load_with(host.clone(), &project, None).unwrap();
+        let gate = PolicyGate {
+            ctx: Arc::new(ctx),
+            script_id: Some("script-1".into()),
+            run_in_background: false,
+        };
+        let err = gate.decide_open(&target, Access::Write).unwrap_err();
+        assert!(err.contains("retry-path"), "{err}");
+
+        let id = err
+            .split("--id=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .expect("pending id in error message");
+        let pending = read_pending_path(&host, id).unwrap();
+        assert_eq!(PathBuf::from(pending.cwd), project);
     }
 }

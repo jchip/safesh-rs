@@ -722,7 +722,6 @@ fn curl(args: &[String], out: &mut Out) -> Option<()> {
             "etag-save",
             "etag-compare",
             "proto",
-            "tlsv1.3",
         ],
         ..Syn::default()
     };

@@ -88,7 +88,7 @@ impl PolicyLauncher {
 
     /// Re-route nested shells, and agent scripts whose `#!` names a shell, to `safesh shell`,
     /// keeping their arguments.
-    fn reroute_shell(&self, req: &mut LaunchRequest) {
+    fn reroute_shell(&self, req: &mut LaunchRequest, add_self_pid: bool) {
         let Some(ctx) = self.ctx.as_deref() else {
             return;
         };
@@ -119,16 +119,29 @@ impl PolicyLauncher {
         args.append(&mut req.args);
         req.args = args;
         req.argv0 = "safesh".into();
-        let chain = match std::env::var(ENV_PARENT_PIDS) {
-            Ok(c) if !c.is_empty() => format!("{c}:{}", std::process::id()),
-            _ => std::process::id().to_string(),
-        };
-        let parent = (ENV_PARENT_PIDS.to_string(), chain);
-        for (k, v) in ctx.nested_env.iter().chain(std::iter::once(&parent)) {
+        let existing = std::env::var(ENV_PARENT_PIDS).unwrap_or_default();
+        let parent = next_parent_pids(&existing, std::process::id(), add_self_pid)
+            .map(|chain| (ENV_PARENT_PIDS.to_string(), chain));
+        for (k, v) in ctx.nested_env.iter().chain(parent.iter()) {
             req.env.retain(|(ek, _)| ek != k);
             req.env.push((k.clone(), v.clone()));
         }
     }
+}
+
+/// Computes the `SAFESH_PARENT_PIDS` value for a rerouted shell.
+/// `spawn` appends `self_pid`; `exec` keeps the same PID so it preserves `existing` unchanged.
+fn next_parent_pids(existing: &str, self_pid: u32, add_self_pid: bool) -> Option<String> {
+    let chain = if add_self_pid {
+        if existing.is_empty() {
+            self_pid.to_string()
+        } else {
+            format!("{existing}:{self_pid}")
+        }
+    } else {
+        existing.to_string()
+    };
+    (!chain.is_empty()).then_some(chain)
 }
 
 /// Set on nested shells: pids of every safesh above them, outermost first, `:`-separated.
@@ -148,11 +161,17 @@ fn abort(message: &str) -> io::Error {
 /// Pids of the safesh processes above this one, outermost first.
 #[cfg(any(unix, windows))]
 fn parent_pids() -> Vec<u32> {
-    std::env::var(ENV_PARENT_PIDS)
-        .unwrap_or_default()
-        .split(':')
+    parse_parent_pids(
+        &std::env::var(ENV_PARENT_PIDS).unwrap_or_default(),
+        std::process::id(),
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn parse_parent_pids(raw: &str, self_pid: u32) -> Vec<u32> {
+    raw.split(':')
         .filter_map(|p| p.parse::<u32>().ok())
-        .filter(|&p| p > 0)
+        .filter(|&p| p > 0 && p != self_pid)
         .collect()
 }
 
@@ -204,7 +223,7 @@ fn exit_on_child_denial() {
 impl ProcessLauncher for PolicyLauncher {
     fn spawn(&self, mut request: LaunchRequest) -> Result<ChildProcess, io::Error> {
         self.check_exec(&request)?;
-        self.reroute_shell(&mut request);
+        self.reroute_shell(&mut request, true);
         let child = DefaultProcessLauncher.spawn(request)?;
         if let (Ok(ctx), Some(pid)) = (self.ctx(), child.pid()) {
             ctx.gate.spawned(pid);
@@ -216,7 +235,7 @@ impl ProcessLauncher for PolicyLauncher {
         if let Err(e) = self.check_exec(&request) {
             return e;
         }
-        self.reroute_shell(&mut request);
+        self.reroute_shell(&mut request, false);
         DefaultProcessLauncher.exec(request)
     }
 
@@ -313,5 +332,30 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
             eprintln!("safesh: {e}");
             Ok(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_parent_pids_filters_self_and_zero() {
+        assert_eq!(parse_parent_pids("100:0:200:bad:300", 200), vec![100, 300]);
+        assert_eq!(parse_parent_pids("42", 42), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn next_parent_pids_only_appends_self_pid_on_spawn() {
+        assert_eq!(next_parent_pids("", 42, true).as_deref(), Some("42"));
+        assert_eq!(
+            next_parent_pids("10:20", 42, true).as_deref(),
+            Some("10:20:42")
+        );
+        assert_eq!(next_parent_pids("", 42, false), None);
+        assert_eq!(
+            next_parent_pids("10:20", 42, false).as_deref(),
+            Some("10:20")
+        );
     }
 }

@@ -112,14 +112,26 @@ pub fn write_approval(
         command: request.command.clone(),
         created_at: now_ms,
     };
-    let path = d.join(format!("approval-{}.json", unique()));
+    let id = unique();
+    let tmp_path = d.join(format!(".tmp-{id}"));
+    let final_path = d.join(format!("approval-{id}.json"));
+    let payload = serde_json::to_string(&record)?;
     let mut o = fs_err::OpenOptions::new();
     o.write(true).create_new(true);
     // Windows: the record inherits the dir's owner-only DACL.
     #[cfg(unix)]
     o.mode(0o600);
-    let mut f = o.open(path)?;
-    f.write_all(serde_json::to_string(&record)?.as_bytes())?;
+    let mut f = o.open(&tmp_path)?;
+    let write_res = f.write_all(payload.as_bytes()).and_then(|()| f.flush());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs_err::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = fs_err::rename(&tmp_path, &final_path) {
+        let _ = fs_err::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 

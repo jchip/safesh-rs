@@ -361,3 +361,33 @@ fn npx_is_hard_denied_even_when_configured_allowed() {
         );
     }
 }
+
+#[test]
+fn run_path_expands_tilde_and_vars() {
+    let f = fx();
+    let dir = f.root.join("project");
+    let home_tool = f.host.home.join("bin/tool");
+    exe(&home_tool);
+    let mut c = with_run(cfg(&dir), &["~/bin/tool"]);
+    c.allow_project_commands = Some(false);
+    let p = policy(&c, &dir, &f.host);
+    assert_allow(&p.check_run(home_tool.to_str().unwrap(), &dir), &home_tool);
+}
+
+#[test]
+#[cfg(unix)]
+fn run_path_canonicalizes_symlinked_dir() {
+    let f = fx();
+    let dir = f.root.join("project");
+    let real_bin = f.root.join("real-bin");
+    let link_bin = f.root.join("link-bin");
+    let real_tool = real_bin.join("tool");
+    exe(&real_tool);
+    std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+    let link_tool = link_bin.join("tool");
+    let mut c = with_run(cfg(&dir), &[link_tool.to_str().unwrap()]);
+    c.allow_project_commands = Some(false);
+    let p = policy(&c, &dir, &f.host);
+    assert_allow(&p.check_run(real_tool.to_str().unwrap(), &dir), &real_tool);
+    assert_allow(&p.check_run(link_tool.to_str().unwrap(), &dir), &link_tool);
+}

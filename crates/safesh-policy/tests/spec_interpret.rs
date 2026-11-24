@@ -820,6 +820,14 @@ fn curl_value_flags_are_skipped() {
 }
 
 #[test]
+fn curl_tlsv1_3_is_boolean_flag() {
+    assert_eq!(
+        go(&["curl", "--tlsv1.3", "-o", "/tmp/out", "https://example.com"]),
+        vec![run("curl"), w("/tmp/out")]
+    );
+}
+
+#[test]
 fn curl_dump_header_and_cookie_jar_are_writes() {
     assert_eq!(
         go(&["curl", "-D", "h.txt", "-c", "jar", "http://x"]),

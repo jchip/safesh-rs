@@ -39,7 +39,12 @@ pub fn parse_bash_args(name: &str, args: &[String]) -> Result<ShellArgs, String>
         match a.as_str() {
             "--" => break,
             "--norc" | "--noprofile" | "--login" | "--posix" | "--noediting" | "--restricted" => {}
-            "--rcfile" | "--init-file" => i += 1,
+            "--rcfile" | "--init-file" => {
+                if args.get(i).is_none() {
+                    return Err(format!("{a} needs an argument"));
+                }
+                i += 1;
+            }
             _ if a.starts_with("--") => return Err(format!("unsupported option {a}")),
             _ if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 => {
                 let sign = &a[..1];
@@ -126,5 +131,15 @@ mod tests {
         assert_eq!(a.positional, vec!["x"]);
         assert!(parse_bash_args("bash", &["-c".into()]).is_err());
         assert!(parse_bash_args("bash", &["--version".into()]).is_err());
+        assert!(parse_bash_args("bash", &["--rcfile".into()]).is_err());
+        assert!(parse_bash_args("bash", &["--init-file".into()]).is_err());
+    }
+
+    #[test]
+    fn rcfile_and_init_file_with_arg() {
+        let a = p(&["--rcfile", "/tmp/rc", "-c", "true"]);
+        assert_eq!(a.command.as_deref(), Some("true"));
+        let b = p(&["--init-file", "/tmp/init", "script.sh"]);
+        assert_eq!(b.script, Some(PathBuf::from("script.sh")));
     }
 }

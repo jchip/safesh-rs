@@ -11,9 +11,19 @@ use crate::{fail, self_exe};
 const CODEX_BEGIN: &str = "# BEGIN SAFESH CODEX HOOKS";
 const CODEX_END: &str = "# END SAFESH CODEX HOOKS";
 
+fn resolve_home(home: Option<&std::ffi::OsStr>, userprofile: Option<&std::ffi::OsStr>) -> PathBuf {
+    home.filter(|s| !s.is_empty())
+        .or_else(|| userprofile.filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
 pub fn install(agent: &str, dry_run: bool) -> u8 {
     let exe = self_exe().to_string_lossy().into_owned();
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = resolve_home(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    );
     let result = match agent {
         "claude" => claude(&home.join(".claude/settings.json"), &exe, dry_run),
         "codex" => {
@@ -345,5 +355,23 @@ mod tests {
             "{t}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_home_falls_back_to_userprofile() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_home(Some(OsStr::new("/home/u")), Some(OsStr::new(r"C:\Users\u"))),
+            PathBuf::from("/home/u")
+        );
+        assert_eq!(
+            resolve_home(None, Some(OsStr::new(r"C:\Users\u"))),
+            PathBuf::from(r"C:\Users\u")
+        );
+        assert_eq!(
+            resolve_home(Some(OsStr::new("")), Some(OsStr::new(r"C:\Users\u"))),
+            PathBuf::from(r"C:\Users\u")
+        );
+        assert_eq!(resolve_home(None, None), PathBuf::new());
     }
 }

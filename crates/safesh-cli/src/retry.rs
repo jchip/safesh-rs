@@ -188,7 +188,10 @@ fn parse_path_choice(choice: &str) -> Option<PathChoice> {
 }
 
 pub fn retry_path(id: &str, choice: &str) -> u8 {
-    let host = HostEnv::from_process();
+    retry_path_with(HostEnv::from_process(), id, choice)
+}
+
+fn retry_path_with(host: HostEnv, id: &str, choice: &str) -> u8 {
     let Some(p) = read_pending_path(&host, id) else {
         return fail(&format!(
             "no pending path approval {id}; it may have expired"
@@ -227,6 +230,7 @@ pub fn retry_path(id: &str, choice: &str) -> u8 {
     if let Err(e) = saved {
         return fail(&e);
     }
+    delete_pending(&host, id, PendingKind::Path);
     rerun(
         host,
         &cwd,
@@ -254,5 +258,36 @@ mod tests {
         assert!(parse_path_choice("x1").is_none());
         assert!(parse_path_choice("r4").is_none());
         assert!(parse_path_choice("r1x").is_none());
+    }
+
+    #[test]
+    fn retry_path_deletes_pending_on_allow() {
+        use safesh_policy::state::pending::{PendingPathRequest, write_pending_path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut host = HostEnv::from_process();
+        host.home = dir.path().join("home");
+        host.tmpdir = Some(dir.path().join("tmp"));
+        host.state_dir = dir.path().join("state");
+        let pending = PendingPathRequest {
+            id: "path-del-1".into(),
+            path: dir.path().join("out.txt").to_string_lossy().into_owned(),
+            operation: PathOperation::Write,
+            cwd: cwd.to_string_lossy().into_owned(),
+            script_hash: "missing-script".into(),
+            run_in_background: None,
+            session_id: None,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        write_pending_path(&host, &pending).unwrap();
+        assert!(read_pending_path(&host, "path-del-1").is_some());
+
+        // Script is not in cache so rerun returns non-zero before touching process cwd,
+        // after retry_path_with has deleted the pending entry.
+        let code = retry_path_with(host.clone(), "path-del-1", "w1");
+        assert_ne!(code, 0);
+        assert!(read_pending_path(&host, "path-del-1").is_none());
     }
 }

@@ -396,6 +396,9 @@ pub fn ask_with(
             modal_deadline = None;
             (Instant::now() + timing.show).min(timing.give_up_at)
         };
+        if Instant::now() >= deadline {
+            continue;
+        }
         crate::trace::step(format!("waiting for the user via {name}"));
         crate::trace::event("approval.ask", serde_json::json!({ "channel": name }));
         // One chime for the whole call, so a fallback channel does not start a second one.
@@ -539,6 +542,27 @@ mod order_tests {
     #[cfg(unix)]
     fn chime_log(sound: &Sound, wait: Duration) -> String {
         use std::os::unix::fs::PermissionsExt;
+        struct WaitForLog {
+            log: PathBuf,
+            wait: Duration,
+            answer: Choice,
+        }
+        impl Channel for WaitForLog {
+            fn available(&self, _: &Env) -> bool {
+                true
+            }
+            fn ask(&self, _: &Env, _: &Prompt, _: Instant) -> Option<Choice> {
+                let end = Instant::now() + self.wait;
+                while Instant::now() < end && !self.log.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // Let the fake player finish flushing before ask_with drops the chime.
+                if !self.wait.is_zero() {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Some(self.answer)
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("played");
         let player = dir.path().join("paplay");
@@ -554,15 +578,19 @@ mod order_tests {
             ..Env::default()
         };
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let fake = |name, answer| {
+        let channels: [Box<dyn Channel>; 2] = [
             Box::new(Fake {
-                name,
+                name: "tmux",
                 modal: true,
-                answer,
+                answer: None,
                 log: Arc::clone(&calls),
-            }) as Box<dyn Channel>
-        };
-        let channels = [fake("tmux", None), fake("gui", Some(Choice::Once))];
+            }),
+            Box::new(WaitForLog {
+                log: log.clone(),
+                wait,
+                answer: Choice::Once,
+            }),
+        ];
         let prompt = Prompt {
             id: "chime-1".into(),
             cwd: "/".into(),
@@ -600,5 +628,67 @@ mod order_tests {
     #[test]
     fn chime_off_plays_nothing() {
         assert_eq!(chime_log(&Sound::On(false), Duration::ZERO), "");
+    }
+
+    #[test]
+    fn expired_modal_deadline_skips_fallback_modal_channel() {
+        struct SlowModal {
+            name: &'static str,
+            sleep: Duration,
+            answer: Option<Choice>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Channel for SlowModal {
+            fn available(&self, _: &Env) -> bool {
+                true
+            }
+            fn ask(&self, _: &Env, _: &Prompt, _: Instant) -> Option<Choice> {
+                self.log.lock().unwrap().push(self.name.into());
+                if !self.sleep.is_zero() {
+                    std::thread::sleep(self.sleep);
+                }
+                self.answer
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            state_dir: dir.path().to_path_buf(),
+            ..Env::default()
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let channels: Vec<Box<dyn Channel>> = vec![
+            Box::new(SlowModal {
+                name: "tmux",
+                sleep: Duration::from_millis(80),
+                answer: None,
+                log: Arc::clone(&log),
+            }),
+            Box::new(SlowModal {
+                name: "gui",
+                sleep: Duration::ZERO,
+                answer: Some(Choice::Once),
+                log: Arc::clone(&log),
+            }),
+        ];
+        let prompt = Prompt {
+            id: "expired-1".into(),
+            cwd: "/".into(),
+            request: Request::Command {
+                commands: vec!["ls".into()],
+                command: None,
+            },
+            tmux: None,
+        };
+        let timing = Timing {
+            show: Duration::from_millis(40),
+            give_up_at: Instant::now() + Duration::from_secs(5),
+        };
+        assert_eq!(
+            ask_with(&channels, &env, &prompt, timing, &Sound::On(false)),
+            None
+        );
+        assert_eq!(*log.lock().unwrap(), ["tmux"]);
     }
 }

@@ -226,12 +226,11 @@ impl Policy {
             },
             // Only explicit paths go to Deno. Names are resolved lazily per check (D2), since
             // resolving the whole allowlist through PATH up front costs tens of ms.
-            run: eff
-                .run
-                .iter()
-                .filter(|r| has_path_sep(r))
-                .cloned()
-                .collect(),
+            run: {
+                let run_paths: Vec<String> =
+                    eff.run.iter().filter(|r| is_run_path(r)).cloned().collect();
+                with_canonical(&abs(&run_paths))
+            },
         };
         let deno = Deno::new(&lists, host, cwd)?;
         let explicit_write = with_canonical(&abs(perms.write.as_deref().unwrap_or_default()));
@@ -572,6 +571,10 @@ impl Deno {
             .query_run(Some(program))
             .map_or(State::Prompt, State::from)
     }
+}
+
+fn is_run_path(entry: &str) -> bool {
+    has_path_sep(entry) || entry.contains('\\') || entry.starts_with('~') || entry.starts_with("${")
 }
 
 /// Paths in both lexical and canonical form, so entries under a symlinked dir (macOS `/tmp`,

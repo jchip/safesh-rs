@@ -162,7 +162,8 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     if val < 0.0 || val.is_nan() || val.is_infinite() {
         return Err(format!("invalid time interval '{s}'"));
     }
-    Ok(Duration::from_secs_f64(val * multiplier))
+    Duration::try_from_secs_f64(val * multiplier)
+        .map_err(|_| format!("invalid time interval '{s}'"))
 }
 
 #[cfg(unix)]
@@ -444,16 +445,31 @@ impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for Time
                         let grace = self
                             .kill_after
                             .unwrap_or_else(|| Duration::from_millis(500));
-                        if tokio::time::timeout(grace, child.wait()).await.is_err() {
-                            if let Some(pid) = pid {
-                                kill_child(pid, pgid, kill_signal());
-                            }
-                            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait())
-                                .await;
-                        }
+                        let mut sent_signal = self.signal;
+                        let grace_res =
+                            if let Ok(wait_res) = tokio::time::timeout(grace, child.wait()).await {
+                                wait_res.ok()
+                            } else {
+                                sent_signal = kill_signal();
+                                if let Some(pid) = pid {
+                                    kill_child(pid, pgid, sent_signal);
+                                }
+                                tokio::time::timeout(Duration::from_millis(500), child.wait())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            };
 
                         if self.preserve_status {
-                            let sig_num = signal_number(self.signal);
+                            if let Some(wait_res) = grace_res {
+                                return Ok(match wait_res {
+                                    ProcessWaitResult::Completed(res) => res,
+                                    ProcessWaitResult::Stopped => {
+                                        ExecutionResult::from(ExecutionExitCode::from(146))
+                                    }
+                                });
+                            }
+                            let sig_num = signal_number(sent_signal);
                             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                             Ok(ExecutionResult::from(ExecutionExitCode::from(
                                 (128 + sig_num) as u8,
@@ -488,5 +504,47 @@ impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for Time
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_rejects_overflow() {
+        assert!(parse_duration("1e20").is_err());
+        assert!(parse_duration("1e308d").is_err());
+        assert!(parse_duration("-1").is_err());
+        assert!(parse_duration("nan").is_err());
+        assert!(parse_duration("inf").is_err());
+        assert!(parse_duration("").is_err());
+        assert_eq!(parse_duration("1").unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_duration("0.5s").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preserve_status_uses_grace_exit_code() {
+        let mut shell = brush_core::Shell::builder()
+            .profile(brush_core::ProfileLoadBehavior::Skip)
+            .rc(brush_core::RcLoadBehavior::Skip)
+            .builtin(
+                "timeout",
+                brush_core::builtins::Registration::of::<TimeoutCommand>(),
+            )
+            .build()
+            .await
+            .unwrap();
+
+        let res = shell
+            .run_dash_c_command(
+                r#"timeout --preserve-status -k 2 0.1 /bin/sh -c 'trap "exit 42" TERM; sleep 5 & wait'"#
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u8::from(res.exit_code), 42);
     }
 }

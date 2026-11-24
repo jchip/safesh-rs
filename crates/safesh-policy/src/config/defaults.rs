@@ -261,7 +261,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 pub fn default_config() -> Config {
     Config {
         permissions: Some(PermissionsConfig {
-            read: Some(strings(&["${CWD}", "${HOME}", "/tmp", "${HOME}/.claude"])),
+            read: Some(strings(&["${CWD}", "/tmp", "${HOME}/.claude"])),
             deny_read: Some(strings(SENSITIVE_READ_PATHS)),
             write: Some(strings(&["/tmp", "/dev/null", "${HOME}/.claude"])),
             deny_write: Some(strings(SENSITIVE_WRITE_PATHS)),

@@ -35,15 +35,25 @@ pub fn candidate_cwds(
     cwds
 }
 
-/// Port of TS `checkCommandAllowedInAnyCwd`: the first allowing decision, else the last decision.
-/// With no cwds the result is `Deny` with `NotFound`.
+fn is_not_found(d: &Decision) -> bool {
+    matches!(
+        d,
+        Decision::Deny {
+            reason: Reason::NotFound,
+            ..
+        }
+    )
+}
+
+/// Port of TS `checkCommandAllowedInAnyCwd`: the first allowing decision, else the last
+/// non-`NotFound` decision (if any), else `Deny` with `NotFound`.
 #[must_use]
 pub fn check_command_allowed_in_any_cwd(
     policy: &Policy,
     command: &str,
     cwds: &[PathBuf],
 ) -> Decision {
-    let mut last = Decision::Deny {
+    let mut best = Decision::Deny {
         resolved: command.into(),
         reason: Reason::NotFound,
     };
@@ -52,9 +62,11 @@ pub fn check_command_allowed_in_any_cwd(
         if d.is_allow() {
             return d;
         }
-        last = d;
+        if !is_not_found(&d) || is_not_found(&best) {
+            best = d;
+        }
     }
-    last
+    best
 }
 
 /// Port of TS `MultiCommandResult`.

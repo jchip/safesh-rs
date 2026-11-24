@@ -97,3 +97,21 @@ fn cmd_34_cd_outside_roots_not_allowed() {
     let list = candidate_cwds("./tool", &base, d.as_deref());
     assert!(!check_command_allowed_in_any_cwd(&p, "./tool", &list).is_allow());
 }
+
+#[test]
+fn any_cwd_prefers_ask_over_not_found() {
+    let f = fx();
+    let base = f.root.join("safesh");
+    let with_tool = f.root.join("with_tool");
+    let empty_dir = f.root.join("empty_dir");
+    fs_err::create_dir_all(&base).unwrap();
+    fs_err::create_dir_all(&empty_dir).unwrap();
+    exe(&with_tool.join("tool"));
+    let mut c = cfg(&base);
+    c.allow_project_commands = Some(false);
+    let p = policy(&c, &base, &f.host);
+
+    // First cwd finds the tool (Ask); second cwd does not (NotFound). Ask must win.
+    let list = vec![with_tool, empty_dir];
+    assert_ask(&check_command_allowed_in_any_cwd(&p, "./tool", &list));
+}

@@ -22,7 +22,7 @@ fn any(list: &[String], subs: &[&str]) -> bool {
 #[test]
 fn cv_1_default_static_lists() {
     let p = default_config().permissions.unwrap();
-    assert_eq!(p.read, v(&["${CWD}", "${HOME}", "/tmp", "${HOME}/.claude"]));
+    assert_eq!(p.read, v(&["${CWD}", "/tmp", "${HOME}/.claude"]));
     // Dynamic home dot-dirs are appended by policy, so only the static prefix is here.
     assert_eq!(p.write, v(&["/tmp", "/dev/null", "${HOME}/.claude"]));
     assert_eq!(p.net, Some(NetPermission::Hosts(vec![])));

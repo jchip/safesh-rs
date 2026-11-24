@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::host::HostEnv;
-use crate::paths::{normalize_lexical, resolve_lexical};
+use crate::paths::{is_path_within, normalize_lexical, resolve_lexical};
 
 /// Directories that mark a project root, in check order.
 pub const PROJECT_MARKERS: [&str; 3] = [".claude", ".git", ".config/safesh"];
@@ -23,13 +23,6 @@ impl Default for FindProjectRootOptions {
             stop_at_home: true,
         }
     }
-}
-
-fn is_within_root(path: &str, root: &str) -> bool {
-    if cfg!(windows) {
-        return crate::winpath::is_within(path, root);
-    }
-    path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Parent of an absolute path, `None` at the root.
@@ -114,17 +107,32 @@ fn expand_home_tilde(path: &str, env: &HostEnv) -> String {
     }
 }
 
-/// Expand `~`, normalize, dedupe, and drop roots nested inside another root.
-/// Relative roots are normalized but not made absolute.
-#[must_use]
-pub fn normalize_workspace_roots(roots: &[String], env: &HostEnv) -> Vec<String> {
+fn normalize_workspace_roots_for(roots: &[String], env: &HostEnv, windows: bool) -> Vec<String> {
     let mut unique: Vec<String> = Vec::new();
     for r in roots {
-        let mut n = normalize_lexical(&expand_home_tilde(r, env));
-        while n.len() > 1 && n.ends_with('/') {
-            n.pop();
+        let expanded = expand_home_tilde(r, env);
+        let mut n = if windows {
+            crate::winpath::normalize(&expanded)
+        } else {
+            normalize_lexical(&expanded)
+        };
+        if windows {
+            while n.ends_with('\\') && !crate::winpath::is_root(&n) {
+                n.pop();
+            }
+        } else {
+            while n.len() > 1 && n.ends_with('/') {
+                n.pop();
+            }
         }
-        if !unique.contains(&n) {
+        let seen = unique.iter().any(|u| {
+            if windows {
+                crate::winpath::same_path(u, &n)
+            } else {
+                u == &n
+            }
+        });
+        if !seen {
             unique.push(n);
         }
     }
@@ -132,13 +140,24 @@ pub fn normalize_workspace_roots(roots: &[String], env: &HostEnv) -> Vec<String>
         .iter()
         .enumerate()
         .filter(|(i, root)| {
-            !unique
-                .iter()
-                .enumerate()
-                .any(|(j, other)| *i != j && is_within_root(root, other))
+            !unique.iter().enumerate().any(|(j, other)| {
+                *i != j
+                    && if windows {
+                        crate::winpath::is_within(root, other)
+                    } else {
+                        is_path_within(root, other)
+                    }
+            })
         })
         .map(|(_, r)| r.clone())
         .collect()
+}
+
+/// Expand `~`, normalize, dedupe, and drop roots nested inside another root.
+/// Relative roots are normalized but not made absolute.
+#[must_use]
+pub fn normalize_workspace_roots(roots: &[String], env: &HostEnv) -> Vec<String> {
+    normalize_workspace_roots_for(roots, env, cfg!(windows))
 }
 
 /// Checkout root plus its top worktree root, for a git checkout containing `cwd`.
@@ -230,4 +249,39 @@ pub fn find_project_root(cwd: &Path, opts: FindProjectRootOptions, env: &HostEnv
         create_fallback_config(&cwd_s);
     }
     cwd.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_env(home: &str) -> HostEnv {
+        HostEnv {
+            home: PathBuf::from(home),
+            tmpdir: None,
+            xdg_config_home: None,
+            path: None,
+            claude_project_dir: None,
+            uid: 0,
+            state_dir: PathBuf::from("/state"),
+        }
+    }
+
+    #[test]
+    fn windows_normalize_roots_dedupes_case_and_trailing_backslash() {
+        let e = test_env(r"C:\Users\dev");
+        assert_eq!(
+            normalize_workspace_roots_for(
+                &[r"C:\Users\Dev".into(), r"c:\users\dev\".into()],
+                &e,
+                true,
+            ),
+            vec![r"C:\Users\Dev"]
+        );
+        // Drive root keeps its trailing backslash and drops nested roots.
+        assert_eq!(
+            normalize_workspace_roots_for(&[r"C:\".into(), r"C:\Users\Dev".into()], &e, true),
+            vec![r"C:\"]
+        );
+    }
 }

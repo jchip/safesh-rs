@@ -288,6 +288,18 @@ fn if_branch_assignments_merge() {
 }
 
 #[test]
+fn suffix_assignment_word_expands_once() {
+    let a = run("export x=$(curl https://example.com > /tmp/out)");
+    let curl_count = a
+        .execs
+        .iter()
+        .filter(|e| e.argv.first() == Some(&Word::Known("curl".into())))
+        .count();
+    assert_eq!(curl_count, 1, "execs: {:?}", a.execs);
+    assert_eq!(a.opens.len(), 1, "opens: {:?}", a.opens);
+}
+
+#[test]
 fn read_invalidates_var() {
     let a = run("P=/a; read P; $P");
     assert_eq!(unknown_execs(&a), 1);

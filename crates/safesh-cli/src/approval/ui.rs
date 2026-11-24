@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Prompt, Request, body_lines, files, numbered_labels};
 
@@ -26,6 +26,8 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let left = Duration::from_millis(deadline_ms).saturating_sub(now);
+    let deadline = Instant::now() + left;
+    #[cfg(not(unix))]
     std::thread::spawn(move || {
         std::thread::sleep(left);
         std::process::exit(0);
@@ -40,7 +42,17 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
     }
     let mut picker = Picker::new(req.choices().len());
     draw(&mut out, req, picker.sel, false);
-    let mut bytes = std::io::stdin().lock().bytes().map_while(Result::ok);
+    let stdin = std::io::stdin().lock();
+    #[cfg(unix)]
+    let mut bytes = TimedBytes {
+        reader: stdin,
+        deadline,
+    };
+    #[cfg(not(unix))]
+    let mut bytes = {
+        let _ = deadline;
+        stdin.bytes().map_while(Result::ok)
+    };
     while let Some(k) = next_key(&mut bytes) {
         match picker.key(k) {
             Step::Pick(i) => {
@@ -53,6 +65,52 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
         }
     }
     0
+}
+
+#[cfg(unix)]
+fn wait_readable(fd: &impl rustix::fd::AsFd, deadline: Instant) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let ts = Timespec::try_from(left).unwrap_or(Timespec {
+            tv_sec: i64::MAX,
+            tv_nsec: 0,
+        });
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => return false,
+            Ok(_) => return true,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct TimedBytes<R> {
+    reader: R,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl<R: Read + rustix::fd::AsFd> Iterator for TimedBytes<R> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if !wait_readable(&self.reader, self.deadline) {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        match self.reader.read(&mut b) {
+            Ok(1) => Some(b[0]),
+            _ => None,
+        }
+    }
 }
 
 /// Lines printed above the choices. The title is in the popup border, not here.
@@ -349,5 +407,22 @@ mod tests {
         assert_eq!(p.key(Key::Digit(1)), Step::Redraw);
         assert_eq!(p.key(Key::Enter), Step::Pick(0));
         assert_eq!(p.key(Key::Cancel), Step::Cancel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_bytes_returns_none_at_deadline_and_reads_before() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"1").unwrap();
+        let mut bytes = TimedBytes {
+            reader,
+            deadline: Instant::now() + Duration::from_millis(80),
+        };
+        assert_eq!(bytes.next(), Some(b'1'));
+        let started = Instant::now();
+        assert_eq!(bytes.next(), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
