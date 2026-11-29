@@ -22,7 +22,7 @@ fn retry_deny_runs_nothing() {
     let e = Env::new();
     let h = e.hook("foobarbaz; echo after > ran.txt");
     let id = h.pending_id();
-    let r = e.run_safesh(&["retry", &format!("--id={id}"), "--choice=4"]);
+    let r = e.run_safesh(&["retry", &format!("--id={id}"), "--choice=5"]);
     assert_eq!(r.code, 0);
     assert!(r.stderr.contains("denied"), "{}", r.stderr);
     assert!(!e.proj.join("ran.txt").exists());
@@ -55,7 +55,7 @@ fn retry_session_scope_applies_to_same_session_only() {
 fn retry_always_global_persists_to_global_config() {
     let e = Env::new();
     let h = e.hook("foobarbaz");
-    e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=5"]);
+    e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=4"]);
     let g = std::fs::read_to_string(e.home.join(".config/safesh/config.json")).unwrap();
     assert!(g.contains("foobarbaz"), "{g}");
     assert_eq!(e.hook("foobarbaz").decision(), "allow");

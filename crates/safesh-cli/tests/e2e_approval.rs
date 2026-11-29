@@ -122,7 +122,7 @@ fn ui_dir(t: &T) -> PathBuf {
 fn tmux_command_round_trip() {
     let t = T::new("2\n");
     assert_eq!(out(&mut t.tmux("c1", &[])), "Project");
-    fs::write(&t.input, "5\n").unwrap();
+    fs::write(&t.input, "4\n").unwrap();
     assert_eq!(out(&mut t.tmux("c2", &[])), "Global");
 }
 

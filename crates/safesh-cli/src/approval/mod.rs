@@ -78,8 +78,8 @@ impl Request {
                 Choice::Once,
                 Choice::Project,
                 Choice::Session,
-                Choice::Deny,
                 Choice::Global,
+                Choice::Deny,
             ],
             Self::Path { .. } => &[Choice::Once, Choice::Session, Choice::Project, Choice::Deny],
         }

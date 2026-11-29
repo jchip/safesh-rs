@@ -111,8 +111,8 @@ pub fn retry(id: &str, choice: &str) -> u8 {
         "1" => Scope::Once,
         "2" => Scope::Project,
         "3" => Scope::Session,
-        "5" => Scope::Global,
-        "4" => {
+        "4" => Scope::Global,
+        "5" => {
             eprintln!("[safesh] Command denied by user.");
             delete_pending(&host, id, PendingKind::Command);
             return 0;

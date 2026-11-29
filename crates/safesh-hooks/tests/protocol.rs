@@ -103,7 +103,7 @@ fn blocked_text() {
     assert!(m.starts_with("[SAFESH] BLOCKED: curl, $x\n\nNOTE: $x is a variable"));
     assert!(m.ends_with("safesh retry --id=7-8 --choice=<user's choice>"));
     assert!(!m.contains("HINT"));
-    assert!(m.contains("5. Always allow (all projects)"));
+    assert!(m.contains("4. Always allow (all projects)\n5. Deny"));
 }
 
 #[test]

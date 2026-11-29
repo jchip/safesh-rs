@@ -67,7 +67,7 @@ enum Cmd {
     Retry {
         #[arg(long)]
         id: String,
-        /// 1 once, 2 always (this project), 3 this session, 4 deny, 5 always (all projects).
+        /// 1 once, 2 always (this project), 3 this session, 4 always (all projects), 5 deny.
         #[arg(long)]
         choice: String,
     },

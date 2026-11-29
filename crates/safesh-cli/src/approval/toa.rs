@@ -223,15 +223,15 @@ pub fn command_choices() -> Vec<ApprovalChoice> {
             access_modes: None,
         },
         ApprovalChoice {
-            id: "deny".into(),
-            label: "Deny".into(),
+            id: "allow_global".into(),
+            label: "Always allow (all projects)".into(),
             hotkey: "4".into(),
             requires_access_mode: None,
             access_modes: None,
         },
         ApprovalChoice {
-            id: "allow_global".into(),
-            label: "Always allow (all projects)".into(),
+            id: "deny".into(),
+            label: "Deny".into(),
             hotkey: "5".into(),
             requires_access_mode: None,
             access_modes: None,
@@ -680,8 +680,8 @@ pub fn send_command_request(
         "allow_once" | "1" => Some(ApprovalOutcome::AllowOnce),
         "allow_session" | "3" => Some(ApprovalOutcome::AllowSession),
         "allow_project" | "2" => Some(ApprovalOutcome::AllowProject),
-        "allow_global" | "5" => Some(ApprovalOutcome::AllowGlobal),
-        "deny" | "4" => Some(ApprovalOutcome::Deny),
+        "allow_global" | "4" => Some(ApprovalOutcome::AllowGlobal),
+        "deny" | "5" => Some(ApprovalOutcome::Deny),
         _ => None,
     }
 }
@@ -1337,9 +1337,9 @@ mod tests {
             assert_eq!(choices[1]["hotkey"], "2");
             assert_eq!(choices[2]["id"], "allow_session");
             assert_eq!(choices[2]["hotkey"], "3");
-            assert_eq!(choices[3]["id"], "deny");
+            assert_eq!(choices[3]["id"], "allow_global");
             assert_eq!(choices[3]["hotkey"], "4");
-            assert_eq!(choices[4]["id"], "allow_global");
+            assert_eq!(choices[4]["id"], "deny");
             assert_eq!(choices[4]["hotkey"], "5");
         }
 

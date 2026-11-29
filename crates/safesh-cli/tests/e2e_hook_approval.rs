@@ -190,7 +190,7 @@ fn session_answer_saves_session_grant() {
 
 #[test]
 fn global_answer_saves_global_config() {
-    let t = T::new("5\n");
+    let t = T::new("4\n");
     let h = t.hook(TOOL);
     assert!(
         h.command().contains("--pending "),
@@ -205,7 +205,7 @@ fn global_answer_saves_global_config() {
 
 #[test]
 fn deny_answer_is_plain_denial() {
-    let t = T::new("4\n");
+    let t = T::new("5\n");
     let h = t.hook(TOOL);
     assert_eq!(h.decision(), "deny", "{}", h.stdout);
     assert!(h.reason().contains("DENIED by the user"), "{}", h.reason());
