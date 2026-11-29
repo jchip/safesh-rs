@@ -4,7 +4,6 @@ pub mod dash;
 
 use safesh_policy::state::pending::PathOperation;
 use std::fmt::Write as _;
-use std::fs::File;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -168,7 +167,7 @@ pub fn nonce() -> String {
     #[cfg(unix)]
     let filled = {
         use std::io::Read;
-        File::open("/dev/urandom")
+        std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut b))
             .is_ok()
     };

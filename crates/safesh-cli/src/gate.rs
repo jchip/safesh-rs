@@ -224,7 +224,12 @@ mod tests {
     fn decide_open_records_base_cwd_in_pending_path() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let outside = dir.path().join("outside");
+        // Not in the system temp dir, where writes are allowed by default (`/tmp` on Linux,
+        // `%TEMP%` on Windows). Next to the test binary is in this repo, but the project isn't,
+        // so the repo is not a workspace root.
+        let exe = std::env::current_exe().unwrap();
+        let outside_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let outside = outside_dir.path().join("outside");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let target = outside.join("secret.txt");
