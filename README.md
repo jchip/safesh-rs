@@ -115,12 +115,14 @@ safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialo
 
 ### Approval dashboard
 
-`safesh-dash` is a desktop app that collects approval prompts in one window. Build and start it:
+`safesh-dash` is a desktop app that collects approval prompts in one window. Install and start it:
 
 ```sh
-cargo build --release -p safesh-dash
-target/release/safesh-dash
+cargo install --locked --path crates/safesh-dash
+safesh-dash
 ```
+
+The install puts it in `~/.cargo/bin`. Run the same install again to update it.
 
 - While it runs, every hook sends its prompt there first (channel `dashboard`). When it isn't running, prompts go to the other channels as before.
 - Prompts queue oldest first. The top one is open. Click another in the list, or use the arrow keys, to look at it.
