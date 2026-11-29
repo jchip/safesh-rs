@@ -296,9 +296,16 @@ fn gui_dialog() {
     c.env("FAKE_OUT", "1. Allow once");
     assert_eq!(out(&mut c), "Once");
 
+    // Exit 1 is the Cancel button on Linux (zenity, kdialog), which denies. On macOS Cancel
+    // prints "false", and a failed osascript gives no answer.
     let mut c = gui(&t, "g2");
     c.env("FAKE_OUT", "1. Allow once").env("FAKE_EXIT", "1");
-    assert_eq!(out(&mut c), "none");
+    let want = if cfg!(target_os = "linux") {
+        "Deny"
+    } else {
+        "none"
+    };
+    assert_eq!(out(&mut c), want);
 
     #[cfg(target_os = "macos")]
     {

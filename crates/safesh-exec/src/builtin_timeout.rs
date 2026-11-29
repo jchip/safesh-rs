@@ -178,10 +178,13 @@ fn kill_child(pid: i32, pgid: Option<i32>, sig: TimeoutSignal) {
     let _ = brush_core::sys::signal::kill_process(pid, sig);
 }
 
+/// Ends the child with exit code 128 + the signal number, which a Unix child killed by that
+/// signal reports. `--preserve-status` returns it.
 #[cfg(windows)]
-fn kill_child(pid: i32, _pgid: Option<i32>, _sig: TimeoutSignal) {
+fn kill_child(pid: i32, _pgid: Option<i32>, sig: TimeoutSignal) {
     if pid > 0 {
-        safesh_policy::compat::terminate_and_wait(pid.cast_unsigned(), 124, 2000);
+        let code = (128 + signal_number(sig)).cast_unsigned();
+        safesh_policy::compat::terminate_and_wait(pid.cast_unsigned(), code, 2000);
     }
 }
 
