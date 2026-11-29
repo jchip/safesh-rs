@@ -1,10 +1,12 @@
 //! Ask the user directly for an approval: tmux popup or desktop dialog (osascript, zenity or
-//! kdialog, or a Windows Forms dialog run by `powershell.exe` on Windows).
+//! kdialog, or a Windows Forms dialog run by `powershell.exe` on Windows), or the `safesh-dash`
+//! app.
 //!
 //! A channel either returns the user's choice or `None`. `None` means the caller falls back to
 //! the text menu. It never means allow.
 
 mod chime;
+mod dash;
 mod files;
 mod gui;
 pub mod once;
@@ -23,166 +25,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use safesh_approval::{
+    Choice, Prompt, Request, body_lines, choice_from_label, numbered_labels,
+};
 use safesh_policy::config::Sound;
-use safesh_policy::state::pending::PathOperation;
-use serde::{Deserialize, Serialize};
-
-/// What the user is asked to approve.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub enum Request {
-    Command {
-        /// Command names to grant.
-        commands: Vec<String>,
-        /// The agent's full command line, shown for context.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command: Option<String>,
-    },
-    Path {
-        path: String,
-        op: PathOperation,
-        /// The agent's command that touches the path, shown for context.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Prompt {
-    /// Pending id. Also names the prompt and answer files, so it must pass `check_id`.
-    pub id: String,
-    pub cwd: String,
-    pub request: Request,
-    /// The agent's tmux pane as `session:window (name)`, so the user knows who is asking.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Choice {
-    Once,
-    Project,
-    Session,
-    Global,
-    Deny,
-}
-
-impl Request {
-    /// Choices offered, in display order. Paths have no global scope, like `retry-path`.
-    #[must_use]
-    pub fn choices(&self) -> &'static [Choice] {
-        match self {
-            Self::Command { .. } => &[
-                Choice::Once,
-                Choice::Project,
-                Choice::Session,
-                Choice::Global,
-                Choice::Deny,
-            ],
-            Self::Path { .. } => &[Choice::Once, Choice::Session, Choice::Project, Choice::Deny],
-        }
-    }
-
-    /// Fixed one-line title. Never built from agent text.
-    #[must_use]
-    pub fn title(&self) -> &'static str {
-        match self {
-            Self::Command { .. } => "safesh: allow these commands?",
-            Self::Path {
-                op: PathOperation::Read,
-                ..
-            } => "safesh: allow reading this path?",
-            Self::Path { .. } => "safesh: allow writing this path?",
-        }
-    }
-}
-
-impl Choice {
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Once => "Allow once",
-            Self::Project => "Always allow (this project)",
-            Self::Session => "Allow for session",
-            Self::Deny => "Deny",
-            Self::Global => "Always allow (all projects)",
-        }
-    }
-}
-
-/// Numbered labels as shown in every channel: `"1. Allow once"`.
-#[must_use]
-pub fn numbered_labels(req: &Request) -> Vec<String> {
-    req.choices()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| format!("{}. {}", i + 1, c.label()))
-        .collect()
-}
-
-/// Maps a picked label (as a channel returns it) back to a choice.
-#[must_use]
-pub fn choice_from_label(req: &Request, label: &str) -> Option<Choice> {
-    let label = label.trim();
-    numbered_labels(req)
-        .iter()
-        .position(|l| l == label)
-        .map(|i| req.choices()[i])
-}
-
-/// Lines with at most this many characters, and at most `MAX_LINES` of them, are shown.
-const MAX_LINE: usize = 200;
-const MAX_LINES: usize = 8;
-
-/// Body text: the agent's commands, or the path and its command. Plain and truncated.
-#[must_use]
-pub fn body_lines(prompt: &Prompt) -> Vec<String> {
-    let items: Vec<String> = match &prompt.request {
-        Request::Command { commands, command } => {
-            let mut v = commands.clone();
-            v.extend(command.iter().map(|c| format!("command: {c}")));
-            v
-        }
-        Request::Path { path, command, .. } => {
-            let mut v = vec![format!("path: {path}")];
-            v.extend(command.iter().map(|c| format!("command: {c}")));
-            v
-        }
-    };
-    let mut out: Vec<String> = items
-        .iter()
-        .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
-        .map(|l| clip(&l))
-        .collect();
-    if out.len() > MAX_LINES {
-        let more = out.len() - (MAX_LINES - 1);
-        out.truncate(MAX_LINES - 1);
-        out.push(format!("+{more} more"));
-    }
-    out.push(String::new());
-    out.push(format!("in {}", clip(&prompt.cwd)));
-    if let Some(t) = &prompt.tmux {
-        out.push(format!("tmux: {}", clip(t)));
-    }
-    out
-}
 
 /// See `Prompt::tmux`.
 #[must_use]
 pub fn tmux_location(env: &Env) -> Option<String> {
     tmux::location(env)
-}
-
-fn clip(s: &str) -> String {
-    let s: String = s.chars().filter(|c| !c.is_control()).collect();
-    if s.chars().count() <= MAX_LINE {
-        return s;
-    }
-    let mut t: String = s.chars().take(MAX_LINE - 1).collect();
-    t.push('…');
-    t
 }
 
 /// The env vars channels look at, captured once.
@@ -309,6 +160,10 @@ pub trait Channel {
     fn is_modal(&self) -> bool {
         true
     }
+    /// Whether the hook plays the chime while this channel asks. The dashboard app plays its own.
+    fn chimes(&self) -> bool {
+        true
+    }
     /// Config name, for the trace.
     fn name(&self) -> &'static str {
         "channel"
@@ -318,6 +173,7 @@ pub trait Channel {
 /// Approval channels by config name. `ask` is not here: it is hook output, not a channel driver.
 fn channel(name: &str) -> Option<Box<dyn Channel>> {
     match name {
+        "dashboard" => Some(Box::new(dash::Dash)),
         "toa" => Some(Box::new(toa::ToaChannel)),
         "tmux" => Some(Box::new(tmux::Tmux)),
         "gui" => Some(Box::new(gui::Gui)),
@@ -402,7 +258,7 @@ pub fn ask_with(
         crate::trace::step(format!("waiting for the user via {name}"));
         crate::trace::event("approval.ask", serde_json::json!({ "channel": name }));
         // One chime for the whole call, so a fallback channel does not start a second one.
-        if chime.is_none() {
+        if chime.is_none() && ch.chimes() {
             chime = chime::start(env, sound);
         }
         if let Some(choice) = ch.ask(env, prompt, deadline) {

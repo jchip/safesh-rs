@@ -15,6 +15,7 @@ The TS repo is at `~/dev/safesh`. Port sources live there under `src/core`, `src
 | `approval-spike-results.md` | A1 spike: which approval channels work from a hook process |
 | `windows-spike-results.md` | P7: native Windows under Git Bash, the seven gaps and how each was fixed, and what is still open |
 | `approval-a2-plan.md` | A2 plan: channel trait, tmux and GUI channels, `approve-ui`, lock and answer files |
+| `dashboard-plan.md` | `safesh-dash` approval dashboard app: queue, history, file protocol |
 | `approval-a3-plan.md` | A3 plan: the hook asks the user at the pre-check, once-grants, hook time budget |
 | `rust-runner-spike-results.md` | P0 spike results: hook coverage, corpus compatibility, latency |
 | `rust-shell-spike.html` | Visual summary of the final design (published artifact) |

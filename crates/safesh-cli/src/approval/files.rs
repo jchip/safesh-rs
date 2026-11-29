@@ -4,7 +4,6 @@
 //! can't write answers or tickets.
 
 use safesh_policy::compat::fs::{DirBuilderExt, OpenOptionsExt};
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -146,7 +145,7 @@ pub fn write_prompt(state_dir: &Path, prompt: &Prompt) -> Option<String> {
     check_id(&prompt.id).ok()?;
     ensure_dir(&ui_dir(state_dir)).ok()?;
     clear(state_dir, &prompt.id);
-    let nonce = nonce();
+    let nonce = safesh_approval::nonce();
     let body = serde_json::to_vec(&PromptFile {
         prompt: prompt.clone(),
         nonce: nonce.clone(),
@@ -197,64 +196,4 @@ fn write_new(path: &Path, body: &[u8]) -> Option<()> {
         .open(path)
         .ok()?;
     f.write_all(body).ok()
-}
-
-fn nonce() -> String {
-    let mut b = [0u8; 16];
-    #[cfg(unix)]
-    let filled = {
-        use std::io::Read;
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut b))
-            .is_ok()
-    };
-    #[cfg(not(unix))]
-    let filled = false;
-
-    if !filled {
-        b = fallback_nonce_bytes();
-    }
-    b.iter().fold(String::new(), |mut s, x| {
-        let _ = write!(s, "{x:02x}");
-        s
-    })
-}
-
-fn fallback_nonce_bytes() -> [u8; 16] {
-    use sha2::{Digest, Sha256};
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let mut h = Sha256::new();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    h.update(nanos.to_le_bytes());
-    h.update(std::process::id().to_le_bytes());
-    h.update(n.to_le_bytes());
-    h.update(RandomState::new().hash_one(n).to_le_bytes());
-    h.update(RandomState::new().hash_one(nanos).to_le_bytes());
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&h.finalize()[..16]);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nonce_is_32_hex_chars_and_unique() {
-        let a = nonce();
-        let b = nonce();
-        assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
-        assert_ne!(fallback_nonce_bytes(), fallback_nonce_bytes());
-    }
 }

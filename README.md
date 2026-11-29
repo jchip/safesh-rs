@@ -113,4 +113,23 @@ safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialo
 - `false` turns it off. A string is an absolute path to a sound file.
 - No sound over SSH or on Windows. A prompt that Claude Code shows itself (the `ask` channel) is drawn by Claude Code, so safesh can't chime for it. Use a Claude Code `Notification` hook there.
 
+### Approval dashboard
+
+`safesh-dash` is a desktop app that collects approval prompts in one window. Build and start it:
+
+```sh
+cargo build --release -p safesh-dash
+target/release/safesh-dash
+```
+
+- While it runs, every hook sends its prompt there first (channel `dashboard`). When it isn't running, prompts go to the other channels as before.
+- Prompts queue oldest first. The top one is open. Click another in the list, or use the arrow keys, to look at it.
+- Answered prompts, and prompts that expired unanswered, move to the History list below. Click one to see it and what happened. History is kept in memory only, so it is gone when you quit the app.
+- Answer with a button or keys `1`-`5`. Choices are ignored for 1 second after a prompt opens, so keys meant for another app can't answer it.
+- The window comes to the front when a prompt arrives, and the chime plays. The app plays the global `approval.sound`; project configs don't change it.
+- With a custom `approval.channels` list, add `"dashboard"` to use it.
+- It detaches from the shell, so the command returns at once. Pass `--foreground` to keep it attached and see its errors.
+- Only one copy runs at a time. Closing the window sends waiting prompts back to the other channels.
+- macOS is the tested platform.
+
 State lives in `/tmp/safesh` (override with `SAFESH_STATE_DIR`).

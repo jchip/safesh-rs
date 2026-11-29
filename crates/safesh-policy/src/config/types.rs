@@ -57,7 +57,8 @@ pub struct EnvConfig {
 }
 
 /// Approval channel names this version knows.
-pub const KNOWN_APPROVAL_CHANNELS: &[&str] = &["toa", "ask", "tmux", "gui"];
+/// `dashboard` is first: it is only available while the `safesh-dash` app runs.
+pub const KNOWN_APPROVAL_CHANNELS: &[&str] = &["dashboard", "toa", "ask", "tmux", "gui"];
 
 /// Interactive approval settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,13 +266,19 @@ mod tests {
             KNOWN_APPROVAL_CHANNELS.contains(&"toa"),
             "KNOWN_APPROVAL_CHANNELS should include 'toa'"
         );
-        assert_eq!(KNOWN_APPROVAL_CHANNELS, &["toa", "ask", "tmux", "gui"]);
+        assert_eq!(
+            KNOWN_APPROVAL_CHANNELS,
+            &["dashboard", "toa", "ask", "tmux", "gui"]
+        );
     }
 
     #[test]
     fn approval_config_resolved_defaults_include_toa() {
         let resolved = ApprovalConfig::resolved(None);
-        assert_eq!(resolved.channels, vec!["toa", "ask", "tmux", "gui"]);
+        assert_eq!(
+            resolved.channels,
+            vec!["dashboard", "toa", "ask", "tmux", "gui"]
+        );
     }
 
     #[test]
