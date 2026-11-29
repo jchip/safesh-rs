@@ -7,11 +7,11 @@ This is the Rust rewrite of [safesh](https://github.com/jchip/safesh) (Deno/Type
 ## Build
 
 ```sh
-cargo build --release
+cargo install --locked --path crates/safesh-cli
 cargo test --workspace
 ```
 
-The binary is `target/release/safesh`. Put it on your `PATH`; the retry hints it prints call `safesh` by name.
+The install puts the `safesh` binary in `~/.cargo/bin`, which must be on your `PATH`. The retry hints it prints call `safesh` by name. Run the same install again to update it.
 
 ## How it works
 
