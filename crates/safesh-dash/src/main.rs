@@ -3,7 +3,8 @@
 //! While it runs, hooks send prompts here (channel `dashboard`). The top prompt is open, and
 //! any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
-//! after that, so keys typed into another app can't answer.
+//! after that. Answer keys work only after a click in the window, so keys typed into another app
+//! can't answer.
 
 mod queue;
 
@@ -11,10 +12,16 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, Key, key::Named};
-use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Element, Fill, Font, Subscription, Task, time, window};
+use iced::widget::text::Wrapping;
+use iced::widget::text_editor::{self, Binding};
+use iced::widget::{
+    button, column, container, pane_grid, row, rule, scrollable, space, text, text_editor as editor,
+};
+use iced::{
+    Border, Center, Color, Element, Fill, Font, Size, Subscription, Task, Theme, font, time, window,
+};
 use safesh_approval::dash::{self, PromptFile};
-use safesh_approval::{Choice, Request, body_lines, numbered_labels};
+use safesh_approval::{Choice, Request};
 use safesh_policy::config::{Config, Sound, get_global_config_json_path};
 use safesh_policy::host::HostEnv;
 use safesh_policy::state::pending::PathOperation;
@@ -24,6 +31,21 @@ use queue::{Done, Outcome, Queue, Shown};
 const POLL: Duration = Duration::from_millis(200);
 const CHIME_EVERY: Duration = Duration::from_secs(5);
 const CHIME_FOR: Duration = Duration::from_secs(30);
+/// The list's share of the window width at start. Drag the divider to change it.
+const LIST_RATIO: f32 = 0.34;
+/// Under this many seconds left, the expiry badge turns to the warning colour.
+const SOON_S: u64 = 15;
+/// iced's bundled sans font has no bold, so bold text would fall back to another font. macOS
+/// gets a system font that has one.
+const UI: Font = if cfg!(target_os = "macos") {
+    Font::with_name("Helvetica Neue")
+} else {
+    Font::DEFAULT
+};
+const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..UI
+};
 
 fn main() -> iced::Result {
     let host = HostEnv::from_process();
@@ -47,7 +69,12 @@ fn main() -> iced::Result {
     )
     .title(App::title)
     .subscription(App::subscription)
-    .window_size((780.0, 480.0))
+    .default_font(UI)
+    .window(window::Settings {
+        size: Size::new(920.0, 580.0),
+        min_size: Some(Size::new(600.0, 380.0)),
+        ..window::Settings::default()
+    })
     .run()
 }
 
@@ -135,6 +162,19 @@ struct App {
     window: Option<window::Id>,
     chime: Option<Chime>,
     error: Option<String>,
+    /// Whether answer keys work: the user clicked in the window since it last lost focus.
+    keys: bool,
+    panes: pane_grid::State<Pane>,
+    /// The shown prompt's command, in a read-only editor so it can be selected and copied.
+    body: text_editor::Content,
+    /// Which prompt `body` holds.
+    body_for: String,
+}
+
+#[derive(Clone, Copy)]
+enum Pane {
+    List,
+    Detail,
 }
 
 #[derive(Debug, Clone)]
@@ -145,10 +185,18 @@ enum Message {
     PickDone(u64),
     Answer(Choice),
     Key(keyboard::Event),
+    Clicked,
+    Unfocused,
+    Resized(pane_grid::ResizeEvent),
+    Body(text_editor::Action),
 }
 
 impl App {
     fn new(state_dir: std::path::PathBuf, sound: Option<String>) -> (Self, Task<Message>) {
+        let (mut panes, list) = pane_grid::State::new(Pane::List);
+        if let Some((_, split)) = panes.split(pane_grid::Axis::Vertical, list, Pane::Detail) {
+            panes.resize(split, LIST_RATIO);
+        }
         let app = Self {
             state_dir,
             sound,
@@ -156,6 +204,10 @@ impl App {
             window: None,
             chime: None,
             error: None,
+            keys: false,
+            panes,
+            body: text_editor::Content::new(),
+            body_for: String::new(),
         };
         (app, window::latest().map(Message::Window))
     }
@@ -172,13 +224,33 @@ impl App {
         Subscription::batch([
             time::every(POLL).map(|_| Message::Tick),
             keyboard::listen().map(Message::Key),
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::Clicked),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+                _ => None,
+            }),
         ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.sync_body();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         let now = Instant::now();
         match message {
             Message::Window(id) => self.window = id,
+            Message::Clicked => self.keys = true,
+            Message::Unfocused => self.keys = false,
+            Message::Resized(e) => self.panes.resize(e.split, e.ratio),
+            Message::Body(action) => {
+                self.chime = None;
+                if !action.is_edit() {
+                    self.body.perform(action);
+                }
+            }
             Message::Tick => return self.tick(now),
             Message::Pick(id) => {
                 self.chime = None;
@@ -199,7 +271,7 @@ impl App {
                 match key.as_ref() {
                     Key::Named(Named::ArrowUp) => self.queue.step(-1, now),
                     Key::Named(Named::ArrowDown) => self.queue.step(1, now),
-                    Key::Character(c) => {
+                    Key::Character(c) if self.keys => {
                         let choice = self.queue.open().and_then(|p| {
                             let n: usize = c.parse().ok()?;
                             p.prompt.request.choices().get(n.checked_sub(1)?).copied()
@@ -208,12 +280,25 @@ impl App {
                             self.answer(choice, now);
                         }
                     }
-                    Key::Named(_) | Key::Unidentified => {}
+                    Key::Character(_) | Key::Named(_) | Key::Unidentified => {}
                 }
             }
             Message::Key(_) => {}
         }
         Task::none()
+    }
+
+    /// Loads the shown prompt's command into `body` when a different prompt is shown.
+    fn sync_body(&mut self) {
+        let (key, file) = match self.queue.shown() {
+            Some(Shown::Waiting(p)) => (format!("w{}", p.prompt.id), Some(p)),
+            Some(Shown::Done(d)) => (format!("d{}", d.key), Some(&d.file)),
+            None => (String::new(), None),
+        };
+        if key != self.body_for {
+            self.body = text_editor::Content::with_text(&file.map(body_text).unwrap_or_default());
+            self.body_for = key;
+        }
     }
 
     fn tick(&mut self, now: Instant) -> Task<Message> {
@@ -261,120 +346,446 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let open_id = self.queue.open().map(|p| p.prompt.id.as_str());
-        let waiting = self.queue.items.iter().map(|p| {
-            let style = if open_id == Some(p.prompt.id.as_str()) {
-                button::primary
-            } else {
-                button::text
-            };
-            button(column![
-                text(summary(p)).size(14),
-                text(format!("{} · {}", ago(p.arrived_ms), place(p))).size(11)
-            ])
-            .width(Fill)
-            .style(style)
-            .on_press(Message::Pick(p.prompt.id.clone()))
+        let grid = pane_grid(&self.panes, |_, pane, _| {
+            pane_grid::Content::new(match pane {
+                Pane::List => self.list(),
+                Pane::Detail => self.detail(),
+            })
+        })
+        .spacing(1)
+        .min_size(200)
+        .on_resize(8, Message::Resized);
+        // The 1px gap between the panes shows this background, which draws the divider.
+        container(grid)
+            .style(|t: &Theme| container::background(t.extended_palette().background.strong.color))
             .into()
-        });
-        let past = self.queue.history.iter().map(|d| {
-            let style = if self.queue.is_shown_done(d.key) {
-                button::secondary
-            } else {
-                button::text
-            };
-            button(column![
-                text(summary(&d.file)).size(13),
-                text(format!("{} · {}", outcome(d.outcome), ago(d.at_ms))).size(11)
-            ])
-            .width(Fill)
-            .style(style)
-            .on_press(Message::PickDone(d.key))
-            .into()
-        });
-        let heading = |s: String| text(s).size(12).into();
-        let list = column(
-            std::iter::once(heading(format!("Waiting ({})", self.queue.items.len())))
-                .chain(waiting)
-                .chain(std::iter::once(heading(format!(
-                    "History ({})",
-                    self.queue.history.len()
-                ))))
-                .chain(past),
-        )
-        .spacing(4);
-        let list = container(scrollable(list))
-            .width(260)
-            .height(Fill)
-            .padding(8);
-        let detail = match self.queue.shown() {
-            Some(Shown::Waiting(p)) => self.detail(p),
-            Some(Shown::Done(d)) => done_detail(d),
-            None => container(text("No prompts waiting").size(16))
-                .center(Fill)
-                .into(),
-        };
-        row![list, detail].into()
     }
 
-    fn detail<'a>(&'a self, p: &'a PromptFile) -> Element<'a, Message> {
+    fn list(&self) -> Element<'_, Message> {
+        let open_id = self.queue.open().map(|p| p.prompt.id.as_str());
+        let waiting = self.queue.items.iter().map(|p| {
+            let sub = text(format!("{} · {}", ago(p.arrived_ms), place(p)))
+                .size(11)
+                .style(text::secondary);
+            item(
+                summary(p),
+                sub.into(),
+                Some(p.prompt.id.as_str()) == open_id,
+                Message::Pick(p.prompt.id.clone()),
+            )
+        });
+        let past = self.queue.history.iter().map(|d| {
+            let sub = row![
+                text(outcome(d.outcome))
+                    .size(11)
+                    .font(BOLD)
+                    .style(move |t| outcome_text(t, d.outcome)),
+                text(format!("· {}", ago(d.at_ms)))
+                    .size(11)
+                    .style(text::secondary),
+            ]
+            .spacing(4);
+            item(
+                summary(&d.file),
+                sub.into(),
+                self.queue.is_shown_done(d.key),
+                Message::PickDone(d.key),
+            )
+        });
+        let mut col = column![section("Waiting", self.queue.items.len())].spacing(2);
+        col = if self.queue.items.is_empty() {
+            col.push(empty_note("Nothing waiting"))
+        } else {
+            col.extend(waiting)
+        };
+        col = col
+            .push(container(rule::horizontal(1)).padding([10, 4]))
+            .push(section("History", self.queue.history.len()));
+        col = if self.queue.history.is_empty() {
+            col.push(empty_note("Answered prompts show here"))
+        } else {
+            col.extend(past)
+        };
+        container(scrollable(col.padding(10)).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(|t: &Theme| container::background(t.extended_palette().background.weakest.color))
+            .into()
+    }
+
+    fn detail(&self) -> Element<'_, Message> {
+        let content = match self.queue.shown() {
+            Some(Shown::Waiting(p)) => self.waiting_detail(p),
+            Some(Shown::Done(d)) => self.done_detail(d),
+            None => {
+                return container(
+                    column![
+                        text("No prompts waiting").size(20).font(BOLD),
+                        text("New prompts show up here, and the window comes to the front.")
+                            .size(13)
+                            .style(text::secondary),
+                    ]
+                    .spacing(6)
+                    .align_x(Center),
+                )
+                .center(Fill)
+                .style(|t: &Theme| {
+                    container::background(t.extended_palette().background.base.color)
+                })
+                .into();
+            }
+        };
+        container(scrollable(container(content).padding(24).max_width(820)).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(|t: &Theme| container::background(t.extended_palette().background.base.color))
+            .into()
+    }
+
+    fn waiting_detail<'a>(&'a self, p: &'a PromptFile) -> Element<'a, Message> {
         let req = &p.prompt.request;
         let armed = self.queue.armed(Instant::now());
+        let left_s = p.deadline_ms.saturating_sub(dash::now_ms()) / 1000;
+        let tone = if left_s < SOON_S {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        };
         let choices = column(
             req.choices()
                 .iter()
-                .zip(numbered_labels(req))
-                .map(|(c, label)| {
-                    let style = match c {
-                        Choice::Deny => button::danger,
-                        Choice::Once => button::primary,
-                        _ => button::secondary,
-                    };
-                    button(text(label))
-                        .width(300)
-                        .style(style)
-                        .on_press_maybe(armed.then_some(Message::Answer(*c)))
-                        .into()
-                }),
+                .enumerate()
+                .map(|(i, c)| choice_button(*c, i + 1, armed)),
         )
-        .spacing(6);
-        let left_s = p.deadline_ms.saturating_sub(dash::now_ms()) / 1000;
+        .spacing(8)
+        .max_width(380);
+        let copy = if cfg!(target_os = "macos") {
+            "⌘C"
+        } else {
+            "Ctrl+C"
+        };
         let mut col = column![
-            text(req.title()).size(18),
-            body(p),
+            header(p, badge(format!("Expires in {left_s}s"), tone)),
+            rule::horizontal(1),
+            self.body_box(p),
+            fields(p),
+            rule::horizontal(1),
             choices,
-            text(format!(
-                "Keys 1-{} answer, arrows move. Expires in {left_s}s.",
-                req.choices().len()
-            ))
-            .size(12),
+            text(if self.keys {
+                format!(
+                    "Keys 1-{} answer · ↑ ↓ move between prompts · {copy} copies selected text",
+                    req.choices().len()
+                )
+            } else {
+                format!(
+                    "Click in the window to answer with keys 1-{}",
+                    req.choices().len()
+                )
+            })
+            .size(12)
+            .style(text::secondary),
         ]
-        .spacing(14);
+        .spacing(18);
         if let Some(e) = &self.error {
-            col = col.push(text(e).size(12));
+            col = col.push(text(e).size(13).style(text::danger));
         }
-        container(scrollable(col)).padding(16).width(Fill).into()
+        col.into()
+    }
+
+    /// A past prompt. Read only: nothing here can answer.
+    fn done_detail<'a>(&'a self, d: &'a Done) -> Element<'a, Message> {
+        let tone = match d.outcome {
+            Outcome::Answered(Choice::Deny) => Tone::Danger,
+            Outcome::Answered(_) => Tone::Success,
+            Outcome::Expired => Tone::Neutral,
+        };
+        column![
+            header(&d.file, badge(outcome(d.outcome), tone)),
+            rule::horizontal(1),
+            self.body_box(&d.file),
+            fields(&d.file),
+            text(format!("{} {}", outcome(d.outcome), ago(d.at_ms)))
+                .size(13)
+                .style(text::secondary),
+        ]
+        .spacing(18)
+        .into()
+    }
+
+    /// The command in a read-only editor. Only selecting and copying keys reach it, so the
+    /// answer keys and arrows still work while it has focus.
+    fn body_box<'a>(&'a self, p: &'a PromptFile) -> Element<'a, Message> {
+        let label = match &p.prompt.request {
+            Request::Command { .. } => "COMMAND",
+            Request::Path { .. } => "PATH",
+        };
+        column![
+            field_label(label),
+            editor(&self.body)
+                .on_action(Message::Body)
+                .key_binding(|k| {
+                    Binding::from_key_press(k).filter(|b| {
+                        matches!(
+                            b,
+                            Binding::Copy
+                                | Binding::SelectAll
+                                | Binding::Select(_)
+                                | Binding::Unfocus
+                        )
+                    })
+                })
+                .font(Font::MONOSPACE)
+                .size(13)
+                .padding(12)
+                .style(code_box),
+        ]
+        .spacing(6)
+        .into()
     }
 }
 
-/// A past prompt. Read only: nothing here can answer.
-fn done_detail(d: &Done) -> Element<'_, Message> {
-    let col = column![
-        text(d.file.prompt.request.title()).size(18),
-        body(&d.file),
-        text(format!("{} {}", outcome(d.outcome), ago(d.at_ms))).size(15),
-    ]
-    .spacing(14);
-    container(scrollable(col)).padding(16).width(Fill).into()
+/// What the read-only editor shows: the agent's full command, or the path and its command.
+fn body_text(p: &PromptFile) -> String {
+    match &p.prompt.request {
+        Request::Command { commands, command } => {
+            command.clone().unwrap_or_else(|| commands.join("\n"))
+        }
+        Request::Path { path, command, .. } => match command {
+            Some(c) => format!("{path}\n\n{c}"),
+            None => path.clone(),
+        },
+    }
 }
 
-fn body(p: &PromptFile) -> Element<'_, Message> {
-    column(
-        body_lines(&p.prompt)
-            .into_iter()
-            .map(|l| text(l).font(Font::MONOSPACE).size(13).into()),
-    )
+fn header<'a>(p: &'a PromptFile, badge: Element<'a, Message>) -> Element<'a, Message> {
+    let (headline, sub) = match &p.prompt.request {
+        Request::Command { commands, .. } => (
+            "Allow these commands?",
+            format!("Grants: {}", commands.join(", ")),
+        ),
+        Request::Path { op, .. } => match op {
+            PathOperation::Read => ("Allow reading this path?", "Read access".into()),
+            PathOperation::Write => ("Allow writing this path?", "Write access".into()),
+        },
+    };
+    row![
+        column![
+            text(headline).size(22).font(BOLD),
+            text(sub).size(13).style(text::secondary),
+        ]
+        .spacing(4)
+        .width(Fill),
+        badge,
+    ]
+    .spacing(12)
+    .align_y(Center)
     .into()
+}
+
+/// Where the prompt came from and when.
+fn fields(p: &PromptFile) -> Element<'_, Message> {
+    let mut col = column![field("Directory", p.prompt.cwd.clone())].spacing(8);
+    if let Some(t) = &p.prompt.tmux {
+        col = col.push(field("tmux", t.clone()));
+    }
+    col.push(field("Arrived", ago(p.arrived_ms))).into()
+}
+
+fn field(label: &str, value: String) -> Element<'_, Message> {
+    row![
+        text(label).size(12).style(text::secondary).width(90),
+        text(value).size(13).width(Fill),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn field_label(label: &str) -> Element<'_, Message> {
+    text(label)
+        .size(11)
+        .font(BOLD)
+        .style(text::secondary)
+        .into()
+}
+
+/// A list heading with a count.
+fn section(label: &str, n: usize) -> Element<'_, Message> {
+    row![
+        field_label(label),
+        space::horizontal(),
+        container(text(n.to_string()).size(11).font(BOLD))
+            .padding([1, 8])
+            .style(|t: &Theme| {
+                let pair = t.extended_palette().background.strong;
+                container::Style {
+                    background: Some(pair.color.into()),
+                    text_color: Some(pair.text),
+                    border: Border::default().rounded(10),
+                    ..container::Style::default()
+                }
+            }),
+    ]
+    .align_y(Center)
+    .padding([6, 8])
+    .into()
+}
+
+fn empty_note(s: &str) -> Element<'_, Message> {
+    container(text(s).size(12).style(text::secondary))
+        .padding([6, 10])
+        .into()
+}
+
+/// One prompt in the list: a summary line over a detail line.
+fn item(
+    title: String,
+    sub: Element<'_, Message>,
+    selected: bool,
+    on_press: Message,
+) -> Element<'_, Message> {
+    let title = text(title)
+        .size(13)
+        .font(Font::MONOSPACE)
+        .wrapping(Wrapping::None);
+    button(container(column![title, sub].spacing(3)).clip(true))
+        .padding([8, 10])
+        .width(Fill)
+        .style(move |t, s| item_style(t, s, selected))
+        .on_press(on_press)
+        .into()
+}
+
+fn item_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    let p = theme.extended_palette();
+    let background = if selected {
+        Some(p.background.strong.color)
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(p.background.weak.color)
+    } else {
+        None
+    };
+    button::Style {
+        background: background.map(Into::into),
+        text_color: p.background.base.text,
+        border: Border {
+            color: if selected {
+                p.primary.base.color
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn choice_button<'a>(c: Choice, n: usize, armed: bool) -> Element<'a, Message> {
+    let key = container(text(n.to_string()).size(11).font(BOLD))
+        .padding([1, 7])
+        .style(|_: &Theme| container::Style {
+            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.2).into()),
+            border: Border::default().rounded(4),
+            ..container::Style::default()
+        });
+    let style = match c {
+        Choice::Deny => button::danger,
+        Choice::Once => button::primary,
+        _ => quiet_button,
+    };
+    button(
+        row![key, text(c.label()).size(14)]
+            .spacing(12)
+            .align_y(Center),
+    )
+    .padding([9, 14])
+    .width(Fill)
+    .style(move |t, s| {
+        let mut st = style(t, s);
+        st.border = st.border.rounded(6);
+        st
+    })
+    .on_press_maybe(armed.then_some(Message::Answer(c)))
+    .into()
+}
+
+/// A choice that is neither the default nor Deny: outlined, so it doesn't look disabled.
+fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.extended_palette();
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (p.background.strong.color, p.background.base.text)
+        }
+        button::Status::Disabled => (p.background.weak.color, p.background.strong.color),
+        button::Status::Active => (p.background.weak.color, p.background.base.text),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: Border {
+            color: p.background.strong.color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Neutral,
+    Warning,
+    Success,
+    Danger,
+}
+
+fn badge<'a>(label: String, tone: Tone) -> Element<'a, Message> {
+    container(text(label).size(12).font(BOLD))
+        .padding([4, 12])
+        .style(move |t: &Theme| {
+            let p = t.extended_palette();
+            let pair = match tone {
+                Tone::Neutral => p.background.strong,
+                Tone::Warning => p.warning.weak,
+                Tone::Success => p.success.weak,
+                Tone::Danger => p.danger.weak,
+            };
+            container::Style {
+                background: Some(pair.color.into()),
+                text_color: Some(pair.text),
+                border: Border::default().rounded(12),
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
+fn outcome_text(theme: &Theme, o: Outcome) -> text::Style {
+    match o {
+        Outcome::Answered(Choice::Deny) => text::danger(theme),
+        Outcome::Answered(_) => text::success(theme),
+        Outcome::Expired => text::secondary(theme),
+    }
+}
+
+fn code_box(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let p = theme.extended_palette();
+    let focused = matches!(status, text_editor::Status::Focused { .. });
+    text_editor::Style {
+        background: p.background.weakest.color.into(),
+        border: Border {
+            color: if focused {
+                p.primary.base.color
+            } else {
+                p.background.strong.color
+            },
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        placeholder: p.secondary.base.color,
+        value: p.background.base.text,
+        selection: p.primary.weak.color,
+    }
 }
 
 fn outcome(o: Outcome) -> String {

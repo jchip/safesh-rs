@@ -125,7 +125,8 @@ target/release/safesh-dash
 - While it runs, every hook sends its prompt there first (channel `dashboard`). When it isn't running, prompts go to the other channels as before.
 - Prompts queue oldest first. The top one is open. Click another in the list, or use the arrow keys, to look at it.
 - Answered prompts, and prompts that expired unanswered, move to the History list below. Click one to see it and what happened. History is kept in memory only, so it is gone when you quit the app.
-- Answer with a button or keys `1`-`5`. Choices are ignored for 1 second after a prompt opens, so keys meant for another app can't answer it.
+- Drag the divider to resize the list. The command shows in a box where you can select and copy it.
+- Answer with a button or keys `1`-`5`. Keys work only after you click in the window, and stop again when it loses focus. So keys meant for another app can't answer a prompt when the window pops up. Choices are also ignored for 1 second after a prompt opens.
 - The window comes to the front when a prompt arrives, and the chime plays. The app plays the global `approval.sound`; project configs don't change it.
 - With a custom `approval.channels` list, add `"dashboard"` to use it.
 - It detaches from the shell, so the command returns at once. Pass `--foreground` to keep it attached and see its errors.
