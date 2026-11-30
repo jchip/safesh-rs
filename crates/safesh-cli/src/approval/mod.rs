@@ -29,6 +29,7 @@ pub use safesh_approval::{
     Choice, Prompt, Request, body_lines, choice_from_label, numbered_labels,
 };
 use safesh_policy::config::Sound;
+use safesh_policy::host::host_var_str;
 
 /// See `Prompt::tmux`.
 #[must_use]
@@ -56,7 +57,8 @@ pub struct Env {
 }
 
 impl Env {
-    const KEYS: &[&str] = &[
+    /// Channel settings. A nested safesh takes them from the pins, like policy's `HOST_KEYS`.
+    pub const KEYS: &[&str] = &[
         "SAFESH_APPROVAL",
         "TMUX",
         "TMUX_PANE",
@@ -82,12 +84,7 @@ impl Env {
     pub fn from_process(state_dir: &Path) -> Self {
         let vars: HashMap<String, String> = Self::KEYS
             .iter()
-            .filter_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| ((*k).to_string(), v))
-            })
+            .filter_map(|k| host_var_str(k).map(|v| ((*k).to_string(), v)))
             .collect();
         #[cfg(windows)]
         let win_root =

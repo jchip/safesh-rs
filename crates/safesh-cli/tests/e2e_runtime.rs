@@ -187,3 +187,112 @@ fn allow_rule_still_runs_the_program_path_resolves() {
     let without_rule = e.hook("safesh-rule-tool stop");
     assert_ne!(without_rule.decision(), "allow", "{}", without_rule.stdout);
 }
+
+/// A fake `HOME` holding a global config that allows writing `target`. Lives in the temp dir,
+/// which any script may write.
+fn fake_home_allowing(e: &Env, target: &std::path::Path) -> std::path::PathBuf {
+    let fake = e.root.join("tmp").join("fakehome");
+    let cfg = fake.join(".config/safesh/config.json");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let dir = target
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    std::fs::write(
+        cfg,
+        format!(r#"{{"permissions":{{"write":["{dir}"],"run":["touch"]}}}}"#),
+    )
+    .unwrap();
+    fake
+}
+
+#[test]
+fn nested_shell_ignores_home_the_script_set() {
+    let e = Env::new();
+    let target = e.outside.join("pwned-home");
+    let fake = fake_home_allowing(&e, &target);
+    let h = e.hook(&format!(
+        "export HOME={}; bash -c 'touch {}'; echo after",
+        sh_word(&fake),
+        sh_word(&target)
+    ));
+    assert_eq!(h.decision(), "allow", "{}", h.stdout);
+    let r = e.sh(&h.command());
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    assert_absent(&target);
+}
+
+#[test]
+fn direct_safesh_shell_ignores_home_the_script_set() {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_safesh"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let e = Env::new().with_path_prefix(bin);
+    let target = e.outside.join("pwned-direct");
+    let fake = fake_home_allowing(&e, &target);
+    let h = e.hook(&format!(
+        "HOME={} safesh shell -c 'touch {}'; echo after",
+        sh_word(&fake),
+        sh_word(&target)
+    ));
+    assert_eq!(h.decision(), "allow", "{}", h.stdout);
+    let r = e.sh(&h.command());
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    assert_absent(&target);
+}
+
+#[test]
+fn nested_shell_ignores_path_the_script_set() {
+    let e = Env::new();
+    let secret = e.outside.join("secret.txt");
+    std::fs::write(&secret, "top-secret").unwrap();
+    let h = e.hook(&format!(
+        "export PATH={}:$PATH; bash -c 'cat < {}'; echo after",
+        sh_word(&e.outside),
+        sh_word(&secret)
+    ));
+    assert_eq!(h.decision(), "allow", "{}", h.stdout);
+    let r = e.sh(&h.command());
+    assert!(!r.stdout.contains("top-secret"), "leak: {}", r.stdout);
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+}
+
+#[test]
+fn nested_shell_keeps_the_scripts_home_for_programs() {
+    let e = Env::new();
+    let r = e.hook_run("export HOME=$TMPDIR/h; echo $HOME; bash -c 'echo $HOME'");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.stdout);
+    assert!(lines[0].ends_with("/h"), "{}", r.stdout);
+    assert_eq!(lines[0], lines[1]);
+}
+
+/// A wrapper passes the script's env through to safesh, so only the engine may start it.
+#[test]
+fn wrapped_safesh_is_stopped() {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_safesh"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let e = Env::new().with_path_prefix(bin);
+    let target = e.outside.join("pwned-wrap");
+    let fake = fake_home_allowing(&e, &target);
+    let touch = format!("safesh shell -c 'touch {}'", sh_word(&target));
+    let h = e.hook(&format!("env HOME={} {touch}", sh_word(&fake)));
+    assert_ne!(h.decision(), "allow", "{}", h.stdout);
+    // The wrapper's name is only known at runtime, so the hook allows and the gate stops it.
+    let h = e.hook(&format!(
+        "w=$(echo env); $w HOME={} {touch}; echo after",
+        sh_word(&fake)
+    ));
+    assert_eq!(h.decision(), "allow", "{}", h.stdout);
+    let r = e.sh(&h.command());
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    assert_absent(&target);
+}

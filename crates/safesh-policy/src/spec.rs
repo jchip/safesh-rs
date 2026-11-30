@@ -228,6 +228,11 @@ fn run(full: &[String], nested: bool) -> Out {
     if nested || !matches!(name, "bash" | "sh" | "dash" | "zsh") {
         out.items.push(Item::Run(prog.clone()));
     }
+    // Only the engine may start safesh: it sets the run's trusted env over the script's. A
+    // wrapper passes the script's env through, so a fake `HOME` would pick the policy.
+    if nested && name.eq_ignore_ascii_case("safesh") {
+        out.ask("safesh started by another program".to_string());
+    }
     let ok = match name {
         // zsh runs in the bash engine too; its script is expected to be bash.
         "bash" | "sh" | "dash" | "zsh" => {

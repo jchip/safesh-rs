@@ -48,14 +48,11 @@ impl Mounts {
 pub fn mounts() -> &'static Mounts {
     static MOUNTS: OnceLock<Mounts> = OnceLock::new();
     MOUNTS.get_or_init(|| {
-        Mounts::from_lookup(
-            |k| std::env::var(k).ok().filter(|v| !v.is_empty()),
-            |root| {
-                std::path::Path::new(root)
-                    .join(r"usr\bin\msys-2.0.dll")
-                    .is_file()
-            },
-        )
+        Mounts::from_lookup(crate::host::host_var_str, |root| {
+            std::path::Path::new(root)
+                .join(r"usr\bin\msys-2.0.dll")
+                .is_file()
+        })
     })
 }
 

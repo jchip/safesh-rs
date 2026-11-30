@@ -111,7 +111,7 @@ fn windows_claude_root() -> Option<&'static str> {
     ROOT.get_or_init(|| {
         let tmp = ["TEMP", "TMP"]
             .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))?;
+            .find_map(|k| crate::host::host_var_str(k))?;
         let tmp = crate::paths::host_path(Path::new(&tmp))
             .map_or(tmp, |p| p.to_string_lossy().into_owned());
         if !crate::winpath::is_absolute(&tmp) {

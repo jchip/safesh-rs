@@ -1096,6 +1096,20 @@ fn env_double_dash() {
 }
 
 #[test]
+fn wrapped_safesh_asks() {
+    let asks = ask("safesh started by another program");
+    assert_eq!(
+        go(&["env", "HOME=/x", "safesh", "shell"]),
+        vec![run("env"), run("safesh"), asks.clone()]
+    );
+    assert_eq!(
+        go(&["nice", "/opt/bin/safesh", "run"]),
+        vec![run("nice"), run("/opt/bin/safesh"), asks]
+    );
+    assert_eq!(go(&["safesh", "retry"]), vec![run("safesh")]);
+}
+
+#[test]
 fn nice_adjustment() {
     // nice -n N sets the niceness; `-10` legacy form is a flag cluster.
     assert_eq!(

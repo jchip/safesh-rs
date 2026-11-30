@@ -87,11 +87,16 @@ impl PolicyLauncher {
     }
 
     /// Re-route nested shells, and agent scripts whose `#!` names a shell, to `safesh shell`,
-    /// keeping their arguments.
+    /// keeping their arguments. A direct `safesh` exec keeps its arguments. Both get the run's
+    /// context env over whatever the script set.
     fn reroute_shell(&self, req: &mut LaunchRequest, add_self_pid: bool) {
         let Some(ctx) = self.ctx.as_deref() else {
             return;
         };
+        if is_safesh(&req.program) {
+            Self::set_nested_env(ctx, req, add_self_pid);
+            return;
+        }
         let mut name = req.argv0.clone();
         let mut lead = Vec::new();
         // Windows: `C:\Git\usr\bin\bash.exe` is `bash`, so it is rerouted too.
@@ -119,6 +124,10 @@ impl PolicyLauncher {
         args.append(&mut req.args);
         req.args = args;
         req.argv0 = "safesh".into();
+        Self::set_nested_env(ctx, req, add_self_pid);
+    }
+
+    fn set_nested_env(ctx: &Ctx, req: &mut LaunchRequest, add_self_pid: bool) {
         let existing = std::env::var(ENV_PARENT_PIDS).unwrap_or_default();
         let parent = next_parent_pids(&existing, std::process::id(), add_self_pid)
             .map(|chain| (ENV_PARENT_PIDS.to_string(), chain));
@@ -127,6 +136,13 @@ impl PolicyLauncher {
             req.env.push((k.clone(), v.clone()));
         }
     }
+}
+
+/// `safesh` by file name, the way policy allows it by name.
+fn is_safesh(program: &Path) -> bool {
+    program
+        .file_stem()
+        .is_some_and(|n| n.eq_ignore_ascii_case("safesh"))
 }
 
 /// Computes the `SAFESH_PARENT_PIDS` value for a rerouted shell.

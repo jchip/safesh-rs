@@ -23,10 +23,62 @@ pub struct HostEnv {
     pub state_dir: PathBuf,
 }
 
+/// Set on every nested safesh: its trusted env values are in `SAFESH_HOST_<KEY>`, pinned by the
+/// top-level run. The plain vars come from the script, which can change them.
+pub const ENV_PINNED: &str = "SAFESH_HOST_PINNED";
+
+/// Prefix of the pinned copies.
+pub const PIN_PREFIX: &str = "SAFESH_HOST_";
+
+/// Env vars that policy reads. A nested safesh takes them from the pins, never from the script.
+pub const HOST_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "PATH",
+    "CLAUDE_PROJECT_DIR",
+    "SAFESH_STATE_DIR",
+    // Windows: where Git Bash is installed.
+    "EXEPATH",
+    "SHELL",
+];
+
+/// A trusted env var: the pinned copy in a nested safesh, else the process's own. Empty is unset.
+#[must_use]
+pub fn host_var(key: &str) -> Option<OsString> {
+    let v = if std::env::var_os(ENV_PINNED).is_some() {
+        std::env::var_os(format!("{PIN_PREFIX}{key}"))
+    } else {
+        std::env::var_os(key)
+    };
+    v.filter(|v| !v.is_empty())
+}
+
+/// [`host_var`] as a `String`.
+#[must_use]
+pub fn host_var_str(key: &str) -> Option<String> {
+    host_var(key).and_then(|v| v.into_string().ok())
+}
+
+/// The pins to hand a nested safesh: every key in `keys`, empty when unset, plus [`ENV_PINNED`].
+#[must_use]
+pub fn pinned_env<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    keys.into_iter()
+        .map(|k| {
+            let v = host_var(k).map(|v| v.to_string_lossy().into_owned());
+            (format!("{PIN_PREFIX}{k}"), v.unwrap_or_default())
+        })
+        .chain([(ENV_PINNED.to_string(), "1".to_string())])
+        .collect()
+}
+
 impl HostEnv {
     #[must_use]
     pub fn from_process() -> Self {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        let var = host_var;
         Self {
             home: home(&var).unwrap_or_else(|| PathBuf::from("/")),
             tmpdir: var("TMPDIR")
@@ -62,7 +114,10 @@ fn home(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
 /// `/tmp/safesh`. On Windows that would be `C:\tmp\safesh`, so the user temp dir is used instead.
 fn default_state_dir() -> PathBuf {
     if cfg!(windows) {
-        std::env::temp_dir().join("safesh")
+        host_var("TMP")
+            .or_else(|| host_var("TEMP"))
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("safesh")
     } else {
         PathBuf::from("/tmp/safesh")
     }

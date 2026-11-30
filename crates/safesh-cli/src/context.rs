@@ -79,7 +79,8 @@ impl Context {
         Self::load(&base, session.as_deref())
     }
 
-    /// Env vars that let nested shells rebuild this context.
+    /// Env vars that let nested shells rebuild this context. The engine sets them over whatever
+    /// the script set, so a nested safesh reads policy and channel inputs from the pins only.
     pub fn nested_env(&self, script_id: Option<&str>) -> Vec<(String, String)> {
         let mut env = vec![(
             ENV_BASE_CWD.to_string(),
@@ -91,6 +92,10 @@ impl Context {
         if let Some(id) = script_id {
             env.push((ENV_SCRIPT.to_string(), id.to_string()));
         }
+        let keys = safesh_policy::host::HOST_KEYS
+            .iter()
+            .chain(crate::approval::Env::KEYS);
+        env.extend(safesh_policy::host::pinned_env(keys.copied()));
         env
     }
 }

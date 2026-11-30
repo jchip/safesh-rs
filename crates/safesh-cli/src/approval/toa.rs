@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use safesh_policy::host::{host_var, host_var_str};
 use safesh_policy::state::pending::PathOperation;
 use serde::{Deserialize, Serialize};
 
@@ -290,8 +291,8 @@ pub struct ToaDiscovery {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    host_var("HOME")
+        .or_else(|| host_var("USERPROFILE"))
         .map(PathBuf::from)
 }
 
@@ -330,20 +331,12 @@ pub fn discover_toa(env: Option<&Env>) -> Option<ToaDiscovery> {
     let mut gateway_url = env
         .and_then(|e| e.var("TOA_GATEWAY_URL"))
         .map(String::from)
-        .or_else(|| {
-            std::env::var("TOA_GATEWAY_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| host_var_str("TOA_GATEWAY_URL"));
 
     let mut hook_token = env
         .and_then(|e| e.var("TOA_HOOK_TOKEN"))
         .map(String::from)
-        .or_else(|| {
-            std::env::var("TOA_HOOK_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| host_var_str("TOA_HOOK_TOKEN"));
 
     // If either is missing, check ~/.toa/runtime.json
     if gateway_url.is_none() || hook_token.is_none() {
@@ -369,7 +362,7 @@ pub fn discover_toa(env: Option<&Env>) -> Option<ToaDiscovery> {
         let disco_path = env
             .and_then(|e| e.var("TOA_API_DISCOVERY"))
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("TOA_API_DISCOVERY").map(PathBuf::from));
+            .or_else(|| host_var("TOA_API_DISCOVERY").map(PathBuf::from));
         if let Some((url, token)) = disco_path.as_deref().and_then(parse_runtime_file) {
             if gateway_url.is_none() {
                 gateway_url = url;
@@ -386,11 +379,7 @@ pub fn discover_toa(env: Option<&Env>) -> Option<ToaDiscovery> {
     let terminal_id = env
         .and_then(|e| e.var("TOA_TERMINAL_ID"))
         .map(String::from)
-        .or_else(|| {
-            std::env::var("TOA_TERMINAL_ID")
-                .ok()
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| host_var_str("TOA_TERMINAL_ID"));
 
     Some(ToaDiscovery {
         gateway_url: gateway_url.trim_end_matches('/').to_string(),
