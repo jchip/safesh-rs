@@ -1,63 +1,128 @@
 //! Runtime gate: turns policy problems into pending files and user-facing messages.
+//!
+//! A block the user can approve is asked through the approval channels first. An approved
+//! block is granted for the rest of this run, and the run goes on.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Instant;
 
 use safesh_exec::{Access, ExecRequest, Gate};
 use safesh_policy::effect::{Decision, Reason};
 use safesh_policy::policy::Problem;
 use safesh_policy::state::pending::{
-    PathOperation, PendingCommand, PendingPathRequest, generate_pending_id, write_pending_command,
-    write_pending_path,
+    PathOperation, PendingCommand, PendingKind, PendingPathRequest, delete_pending,
+    generate_pending_id, write_pending_command, write_pending_path,
 };
 
+use crate::approval::once::OnceGrant;
+use crate::approval::{self, Choice, Request};
 use crate::context::Context;
+use crate::retry::{Scope, save_command_grant, save_path_grant};
 use crate::{messages, trace};
 use serde_json::json;
 
 pub struct PolicyGate {
-    pub ctx: Arc<Context>,
+    /// Replaced when the user approves a block at runtime.
+    ctx: RwLock<Arc<Context>>,
     /// Cached script this run executes. Without it there is nothing to retry.
-    pub script_id: Option<String>,
-    pub run_in_background: bool,
+    script_id: Option<String>,
+    run_in_background: bool,
 }
+
+/// A stop the gate hands back: the message, and the prompt to show if the user can approve it.
+struct Block {
+    message: String,
+    ask: Option<Ask>,
+}
+
+impl Block {
+    fn text(message: String) -> Self {
+        Self { message, ask: None }
+    }
+}
+
+struct Ask {
+    pending_id: String,
+    kind: PendingKind,
+    request: Request,
+}
+
+/// Most prompts for one exec or open. An exec can need a command grant, then a path grant.
+const MAX_ASKS: usize = 3;
 
 pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 impl PolicyGate {
-    fn block_command(&self, commands: &[String], cwd: &Path, reasons: &[String]) -> String {
+    pub fn new(ctx: Context, script_id: Option<String>, run_in_background: bool) -> Self {
+        Self {
+            ctx: RwLock::new(Arc::new(ctx)),
+            script_id,
+            run_in_background,
+        }
+    }
+
+    fn ctx(&self) -> Arc<Context> {
+        Arc::clone(&self.ctx.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn block_command(
+        &self,
+        commands: &[String],
+        argv: &[String],
+        cwd: &Path,
+        reasons: &[String],
+    ) -> Block {
         let Some(script) = &self.script_id else {
-            return messages::denied(&commands.join(", "), reasons);
+            return Block::text(messages::denied(&commands.join(", "), reasons));
         };
+        let ctx = self.ctx();
         let pending = PendingCommand {
             id: generate_pending_id(),
             script_hash: script.clone(),
             commands: commands.to_vec(),
             cwd: cwd.to_string_lossy().into_owned(),
-            project_dir: Some(self.ctx.project_dir.to_string_lossy().into_owned()),
+            project_dir: Some(ctx.project_dir.to_string_lossy().into_owned()),
             timeout: None,
             run_in_background: self.run_in_background.then_some(true),
-            session_id: self.ctx.session_id.clone(),
+            session_id: ctx.session_id.clone(),
             created_at: now_iso(),
         };
-        match write_pending_command(&self.ctx.host, &pending) {
-            Ok(()) => messages::blocked(commands, &pending.id, reasons),
-            Err(e) => messages::denied(
+        match write_pending_command(&ctx.host, &pending) {
+            Ok(()) => Block {
+                message: messages::blocked(commands, &pending.id, reasons),
+                ask: Some(Ask {
+                    pending_id: pending.id,
+                    kind: PendingKind::Command,
+                    request: Request::Command {
+                        commands: commands.to_vec(),
+                        command: Some(argv.join(" ")),
+                    },
+                }),
+            },
+            Err(e) => Block::text(messages::denied(
                 &commands.join(", "),
                 &[format!("cannot save pending approval: {e}")],
-            ),
+            )),
         }
     }
 
-    fn block_path(&self, path: &Path, access: Access, cwd: &Path) -> String {
+    fn block_path(
+        &self,
+        path: &Path,
+        access: Access,
+        cwd: &Path,
+        argv: Option<&[String]>,
+    ) -> Block {
         let Some(script) = &self.script_id else {
-            return messages::denied(
+            return Block::text(messages::denied(
                 &path.to_string_lossy(),
                 &["path is outside the allowed lists".into()],
-            );
+            ));
         };
+        let ctx = self.ctx();
         let pending = PendingPathRequest {
             id: generate_pending_id(),
             path: path.to_string_lossy().into_owned(),
@@ -68,21 +133,139 @@ impl PolicyGate {
             cwd: cwd.to_string_lossy().into_owned(),
             script_hash: script.clone(),
             run_in_background: self.run_in_background.then_some(true),
-            session_id: self.ctx.session_id.clone(),
+            session_id: ctx.session_id.clone(),
             created_at: now_iso(),
         };
-        match write_pending_path(&self.ctx.host, &pending) {
-            Ok(()) => messages::path_blocked(
-                &pending.path,
-                access == Access::Write,
-                path.is_dir(),
-                &pending.id,
-            ),
-            Err(e) => messages::denied(
+        match write_pending_path(&ctx.host, &pending) {
+            Ok(()) => Block {
+                message: messages::path_blocked(
+                    &pending.path,
+                    access == Access::Write,
+                    path.is_dir(),
+                    &pending.id,
+                ),
+                ask: Some(Ask {
+                    pending_id: pending.id.clone(),
+                    kind: PendingKind::Path,
+                    request: Request::Path {
+                        path: pending.path,
+                        op: pending.operation,
+                        command: argv.map(|a| a.join(" ")),
+                    },
+                }),
+            },
+            Err(e) => Block::text(messages::denied(
                 &pending.path,
                 &[format!("cannot save pending approval: {e}")],
-            ),
+            )),
         }
+    }
+
+    /// Runs `decide`. When it blocks with something the user can approve, asks the user, and
+    /// on an allow grants it for this run and decides again.
+    fn resolve(&self, decide: impl Fn() -> Result<(), Block>) -> Result<(), String> {
+        let mut last: Option<Request> = None;
+        for _ in 0..=MAX_ASKS {
+            let block = match decide() {
+                Ok(()) => return Ok(()),
+                Err(b) => b,
+            };
+            // The same request again means the grant did not take; asking again would loop.
+            let Some(ask) = block.ask.filter(|a| last.as_ref() != Some(&a.request)) else {
+                return Err(block.message);
+            };
+            let Some(choice) = self.ask_user(&ask) else {
+                return Err(block.message);
+            };
+            self.answered(&ask, choice)?;
+            last = Some(ask.request);
+        }
+        Err(messages::denied(
+            "this command",
+            &["too many prompts".into()],
+        ))
+    }
+
+    fn ask_user(&self, ask: &Ask) -> Option<Choice> {
+        let ctx = self.ctx();
+        let wait = ctx.approval.runtime_timeout;
+        if wait.is_zero() {
+            return None;
+        }
+        let env = approval::Env::from_process(&ctx.host.state_dir);
+        let prompt = approval::Prompt {
+            id: ask.pending_id.clone(),
+            cwd: ctx.base_cwd.to_string_lossy().into_owned(),
+            request: ask.request.clone(),
+            tmux: approval::tmux_location(&env),
+        };
+        let timing = approval::Timing {
+            show: wait,
+            give_up_at: Instant::now() + wait,
+        };
+        trace::event(
+            "approval.start",
+            json!({
+                "pending": ask.pending_id,
+                "channels": ctx.approval.channels,
+                "show_sec": wait.as_secs(),
+                "runtime": true,
+            }),
+        );
+        let choice = approval::ask_user(
+            &ctx.approval.channels,
+            &env,
+            &prompt,
+            timing,
+            &ctx.approval.sound,
+        );
+        trace::event(
+            "approval.end",
+            json!({ "pending": ask.pending_id, "choice": choice.map(Choice::label) }),
+        );
+        choice
+    }
+
+    /// Applies the user's answer: saves the grant at its scope and adds it to this run.
+    fn answered(&self, ask: &Ask, choice: Choice) -> Result<(), String> {
+        let ctx = self.ctx();
+        let host = &ctx.host;
+        delete_pending(host, &ask.pending_id, ask.kind);
+        let what = match &ask.request {
+            Request::Command { commands, .. } => commands.join(", "),
+            Request::Path { path, .. } => path.clone(),
+        };
+        let scope = match choice {
+            Choice::Deny => return Err(format!("[SAFESH] DENIED by the user: {what}")),
+            Choice::Once => Scope::Once,
+            Choice::Project => Scope::Project,
+            Choice::Session => Scope::Session,
+            Choice::Global => Scope::Global,
+        };
+        let session = ctx.session_id.as_deref();
+        let mut grant = OnceGrant::default();
+        let saved = match &ask.request {
+            Request::Command { commands, .. } => {
+                grant.commands.clone_from(commands);
+                save_command_grant(host, commands, &ctx.project_dir, session, scope)
+            }
+            Request::Path { path, op, .. } => {
+                let paths = vec![path.clone()];
+                if *op == PathOperation::Read {
+                    grant.read = paths;
+                } else {
+                    grant.write = paths;
+                }
+                let (r, w) = (&grant.read, &grant.write);
+                save_path_grant(host, r, w, &ctx.project_dir, session, scope)
+            }
+        };
+        let next = saved
+            .and_then(|_| ctx.with_grant(grant))
+            .map_err(|e| messages::denied(&what, &[e]))?;
+        *self.ctx.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        trace::step("approved, going on");
+        Ok(())
     }
 }
 
@@ -102,14 +285,14 @@ fn reason_text(decision: &Decision) -> Option<String> {
 }
 
 impl PolicyGate {
-    fn decide_exec(&self, req: &ExecRequest<'_>) -> Result<(), String> {
+    fn decide_exec(&self, req: &ExecRequest<'_>) -> Result<(), Block> {
         let program: PathBuf = if req.program.is_absolute() {
             req.program.to_path_buf()
         } else {
             req.cwd.join(req.program)
         };
         let problems = self
-            .ctx
+            .ctx()
             .policy
             .check_exec(&req.argv, Some(&program), req.cwd);
         if problems.is_empty() {
@@ -125,14 +308,14 @@ impl PolicyGate {
                 Problem::Rule { .. } => (argv0, Some("denied by a rule".into())),
                 Problem::Ask(r) => (argv0, Some(r.clone())),
             };
-            return Err(messages::denied(
+            return Err(Block::text(messages::denied(
                 &what,
                 &why.into_iter().collect::<Vec<_>>(),
-            ));
+            )));
         }
         // Only path problems: offer a path grant, as TS did for sandbox path errors.
         if let [Problem::Path { path, access, .. }] = problems.as_slice() {
-            return Err(self.block_path(path, *access, req.cwd));
+            return Err(self.block_path(path, *access, req.cwd, Some(&req.argv)));
         }
         let mut commands = Vec::new();
         let mut reasons = Vec::new();
@@ -155,20 +338,21 @@ impl PolicyGate {
         if commands.is_empty() {
             commands.push(argv0);
         }
-        Err(self.block_command(&commands, req.cwd, &reasons))
+        Err(self.block_command(&commands, &req.argv, req.cwd, &reasons))
     }
 
-    fn decide_open(&self, path: &Path, access: Access) -> Result<(), String> {
+    fn decide_open(&self, path: &Path, access: Access) -> Result<(), Block> {
         let cwd = path.parent().unwrap_or(path);
-        match self.ctx.policy.check_path(path, cwd, access) {
+        let ctx = self.ctx();
+        match ctx.policy.check_path(path, cwd, access) {
             Decision::Allow { .. } => Ok(()),
             Decision::Ask { resolved, .. } => {
-                Err(self.block_path(&resolved, access, &self.ctx.base_cwd))
+                Err(self.block_path(&resolved, access, &ctx.base_cwd, None))
             }
-            d @ Decision::Deny { .. } => Err(messages::denied(
+            d @ Decision::Deny { .. } => Err(Block::text(messages::denied(
                 &path.to_string_lossy(),
                 &reason_text(&d).into_iter().collect::<Vec<_>>(),
-            )),
+            ))),
         }
     }
 }
@@ -185,7 +369,7 @@ fn trace_denial(ev: &str, fields: serde_json::Value, message: &str) {
 impl Gate for PolicyGate {
     fn check_exec(&self, req: &ExecRequest<'_>) -> Result<(), String> {
         let argv = trace::preview(&req.argv.join(" "));
-        let r = self.decide_exec(req);
+        let r = self.resolve(|| self.decide_exec(req));
         match &r {
             Ok(()) => {
                 trace::event("exec", json!({ "argv": argv }));
@@ -197,7 +381,7 @@ impl Gate for PolicyGate {
     }
 
     fn runs_in_engine(&self, program: &Path, cwd: &Path) -> bool {
-        self.ctx.policy.is_agent_script(program, cwd)
+        self.ctx().policy.is_agent_script(program, cwd)
     }
 
     fn spawned(&self, pid: i32) {
@@ -205,7 +389,7 @@ impl Gate for PolicyGate {
     }
 
     fn check_open(&self, path: &Path, access: Access) -> Result<(), String> {
-        let r = self.decide_open(path, access);
+        let r = self.resolve(|| self.decide_open(path, access));
         if let Err(m) = &r {
             let fields = json!({ "path": path, "access": format!("{access:?}").to_lowercase() });
             trace_denial("open.blocked", fields, m);
@@ -238,12 +422,11 @@ mod tests {
         host.tmpdir = Some(dir.path().join("tmp"));
         host.state_dir = dir.path().join("state");
         let ctx = Context::load_with(host.clone(), &project, None).unwrap();
-        let gate = PolicyGate {
-            ctx: Arc::new(ctx),
-            script_id: Some("script-1".into()),
-            run_in_background: false,
-        };
-        let err = gate.decide_open(&target, Access::Write).unwrap_err();
+        let gate = PolicyGate::new(ctx, Some("script-1".into()), false);
+        let err = gate
+            .decide_open(&target, Access::Write)
+            .unwrap_err()
+            .message;
         assert!(err.contains("retry-path"), "{err}");
 
         let id = err

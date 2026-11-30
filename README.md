@@ -101,6 +101,17 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 - `~` is expanded. Lists from all config files are merged.
 - A project script with a `sh` or `bash` `#!` line runs inside safesh, so each command it calls is still checked.
 
+### Approvals while a script runs
+
+Some blocks are only found while the script runs, such as a command name built at runtime or a write inside a nested script. safesh asks you then, through the same channels as before the run. If you allow, the script goes on from that point. It does not start over. Nested shells ask too.
+
+- A runtime prompt waits up to `runtimeTimeoutSec`, 45 seconds by default. Keep it well under the agent's Bash tool timeout.
+- Set `runtimeTimeoutSec` to `0` to turn runtime prompts off. Then a runtime block stops the script with the retry menu, as before.
+
+```json
+{ "approval": { "runtimeTimeoutSec": 45 } }
+```
+
 ### Approval sound
 
 safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialog or TOA). It plays again every 5 seconds while the prompt waits, for up to 30 seconds. It stops when you answer.

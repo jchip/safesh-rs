@@ -21,6 +21,8 @@ pub struct Context {
     pub policy: Policy,
     pub warnings: Vec<String>,
     pub approval: safesh_policy::config::ResolvedApproval,
+    /// Merged config the policy was built from, so a runtime grant can rebuild it.
+    config: Config,
 }
 
 impl Context {
@@ -66,6 +68,28 @@ impl Context {
             policy,
             warnings: loaded.warnings,
             approval,
+            config: loaded.config,
+        })
+    }
+
+    /// This context with `grant` added to its policy. Config files are not read again.
+    pub fn with_grant(&self, grant: crate::approval::once::OnceGrant) -> Result<Self, String> {
+        let mut config = self.config.clone();
+        grant.apply(&mut config);
+        let opts = PolicyOptions {
+            session_id: self.session_id.clone(),
+        };
+        let policy =
+            Policy::new(&config, &self.base_cwd, &self.host, &opts).map_err(|e| e.to_string())?;
+        Ok(Self {
+            host: self.host.clone(),
+            base_cwd: self.base_cwd.clone(),
+            session_id: self.session_id.clone(),
+            project_dir: self.project_dir.clone(),
+            policy,
+            warnings: Vec::new(),
+            approval: self.approval.clone(),
+            config,
         })
     }
 

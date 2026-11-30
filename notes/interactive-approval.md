@@ -67,6 +67,12 @@ With a channel, the gate asks first:
 
 The agent's Bash tool has its own timeout (Claude Code defaults to 2 minutes). The runtime prompt timeout must stay well under it.
 
+Built 2026-11-30 (A4):
+- A nested shell asks too. Its grants last for that shell only, so its parent asks again for the same thing.
+- After an allow, the gate rebuilds this run's policy with the grant added and checks the exec or open again. An exec can need a command prompt, then a path prompt. If the same prompt comes back, the grant did not take, and the gate stops instead of asking again.
+- `runtimeTimeoutSec: 0` turns runtime prompts off.
+- A nested shell takes its channel settings (`TMUX`, `DISPLAY`, `TOA_*`, `SAFESH_STATE_DIR`...) from the values the top-level run pinned, never from the script. Otherwise a script could send the prompt to a tmux, X server, TOA server or dash it runs, and answer it. See `architecture.md`, "Nested shells".
+
 ### 4.3 Once-grants
 
 "Allow once" must cover exactly one run of one script.
@@ -143,7 +149,7 @@ Limits:
 | A1 spike | From a real hook process, verify: tmux popup with `-t $TMUX_PANE`; macOS `osascript` dialog; Linux zenity; "ask" with `updatedInput`, what the model sees, and what "don't ask again" saves | a short results note with each fact confirmed or refuted |
 | A2 | Channel trait, GUI and tmux channels, `approve-ui` TUI, lock and queue, answer files | unit tests with a fake channel; manual test on macOS and Linux |
 | A3 | Pre-check uses channels (4.1) and once-grants (4.3) | e2e tests with a fake channel binary |
-| A4 | Runtime gate uses channels (4.2) | e2e test: approved runtime exec continues without a rerun |
+| A4 | Runtime gate uses channels (4.2) | e2e test: approved runtime exec continues without a rerun. Done 2026-11-30 |
 | A5 | Claude Code "ask" channel with tokens (section 5) | e2e test of the token rules; manual test in Claude Code |
 | A6 | Default argv rules for tmux and GUI automation tools | rules tests |
 | A0 | Deny-write for policy files (6.1) | done 2026-11-06 |

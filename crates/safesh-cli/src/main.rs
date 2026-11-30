@@ -295,11 +295,7 @@ pub(crate) fn execute(
 ) -> u8 {
     trace::step("running the script");
     let nested_env = ctx.nested_env(script_id.as_deref());
-    let gate = Arc::new(PolicyGate {
-        ctx: Arc::new(ctx),
-        script_id,
-        run_in_background: background,
-    });
+    let gate = Arc::new(PolicyGate::new(ctx, script_id, background));
     let config = safesh_exec::RunConfig {
         args,
         self_exe: self_exe(),

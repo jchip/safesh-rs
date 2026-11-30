@@ -112,6 +112,26 @@ impl T {
     fn hook(&self, command: &str) -> Hook {
         self.hook_with(&["hook", "claude"], command, "s1", &[])
     }
+
+    /// Hook must allow; then runs the rewrite with the fake popup reachable.
+    fn run(&self, command: &str) -> Run {
+        let h = self.hook(command);
+        assert_eq!(h.decision(), "allow", "{} {}", h.stdout, h.stderr);
+        assert_eq!(self.log(), "", "the hook asked: {}", self.log());
+        let mut c = std::process::Command::new(sh_path());
+        c.arg("-c").arg(h.command());
+        let o = self.e.safesh(&[]);
+        c.env_clear()
+            .envs(o.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .current_dir(&self.e.proj)
+            .env_remove("SAFESH_APPROVAL")
+            .env("SAFESH_TEST_BIN_DIRS", &self.bin)
+            .env("TMUX", "/fake,1,0")
+            .env("TMUX_PANE", "%1")
+            .env("FAKE_LOG", &self.log)
+            .env("FAKE_INPUT", &self.input);
+        Run::of(&c.output().expect("spawn sh"))
+    }
 }
 
 fn wait_hook(child: std::process::Child) -> Hook {
@@ -355,4 +375,83 @@ fn default_budget_still_asks() {
         h.stderr
     );
     assert!(t.log().contains("start"));
+}
+
+/// The command name is only known at runtime, so the hook allows and the gate asks.
+const HIDDEN_TOOL: &str = "x=$(echo ./hello.sh); $x; echo after";
+
+#[test]
+fn runtime_once_goes_on_without_a_rerun() {
+    let t = T::new("1\n");
+    let r = t.run(HIDDEN_TOOL);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "ran-tool\nafter\n");
+    assert!(t.log().contains("start"));
+    assert_eq!(pending_files(&t), 0);
+    // Once is for this run only: the next run asks again.
+    t.type_input("");
+    fs::remove_file(&t.log).unwrap();
+    let again = t.run(HIDDEN_TOOL);
+    assert_eq!(again.code, 126, "once-grant reused: {}", again.stdout);
+    assert!(t.log().contains("start"));
+}
+
+#[test]
+fn runtime_project_answer_saves_to_project_config() {
+    let t = T::new("2\n");
+    let r = t.run(HIDDEN_TOOL);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("after"), "{}", r.stdout);
+    let cfg = t.e.read_proj(".config/safesh/config.local.json");
+    assert!(cfg.contains("hello.sh"), "{cfg}");
+}
+
+#[test]
+fn runtime_deny_stops_without_retry() {
+    let t = T::new("5\n");
+    let r = t.run(HIDDEN_TOOL);
+    assert_eq!(r.code, 126, "{}", r.stdout);
+    assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    assert!(r.stderr.contains("DENIED by the user"), "{}", r.stderr);
+    assert!(!r.stderr.contains("retry"), "{}", r.stderr);
+    assert_eq!(pending_files(&t), 0);
+}
+
+#[test]
+fn runtime_no_answer_gives_text_menu() {
+    let t = T::new("");
+    let r = t.run(HIDDEN_TOOL);
+    assert_eq!(r.code, 126, "{}", r.stdout);
+    assert!(r.stderr.contains("safesh retry --id="), "{}", r.stderr);
+    assert!(t.log().contains("start"));
+}
+
+#[test]
+fn runtime_timeout_zero_turns_prompts_off() {
+    let t = T::new("1\n");
+    t.e.write_global_config(
+        r#"{"approval":{"channels":["tmux"],"runtimeTimeoutSec":0},"allowProjectCommands":false}"#,
+    );
+    let r = t.run(HIDDEN_TOOL);
+    assert_eq!(r.code, 126, "{}", r.stdout);
+    assert_eq!(t.log(), "");
+}
+
+/// A nested shell asks too, with the channel settings the run started with, even when the
+/// script drops them.
+#[test]
+fn runtime_nested_shell_asks_and_goes_on() {
+    let t = T::new("1\n");
+    let f = t.e.outside.join("nested.txt");
+    t.e.write("w.sh", &format!("echo data > {}\n", sh_word(&f)));
+    let r = t.run("unset TMUX TMUX_PANE; bash w.sh; echo after");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("after"), "{}", r.stdout);
+    assert_eq!(fs::read_to_string(&f).unwrap().trim(), "data");
+    let (args, _) = t.popup();
+    assert!(
+        args.lines()
+            .any(|a| a == " safesh: allow writing this path? "),
+        "{args}"
+    );
 }
