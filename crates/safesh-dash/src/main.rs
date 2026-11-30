@@ -1,12 +1,18 @@
 //! `safesh-dash`: one window that queues safesh approval prompts, oldest first.
 //!
-//! While it runs, hooks send prompts here (channel `dashboard`). The top prompt is open, and
+//! While it runs, hooks send prompts here (channel `dashboard`), over its socket on Unix or
+//! through files. The top prompt is open, and
 //! any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
 //! can't answer.
 
 mod queue;
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix listener makes events")
+)]
+mod sock;
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -76,6 +82,25 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     })
     .run()
+}
+
+/// Sets the Dock icon. A bare binary has no app bundle, so macOS would show its generic icon.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "setApplicationIconImage has no safe binding")]
+fn dock_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../assets/icon.png"));
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: on the main thread, with a valid image.
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
 fn already_running(host: &HostEnv) -> ! {
@@ -169,6 +194,8 @@ struct App {
     body: text_editor::Content,
     /// Which prompt `body` holds.
     body_for: String,
+    /// Prompts that came over the socket, each with its way back to the hook.
+    sock: Vec<sock::Arrival>,
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +214,7 @@ enum Message {
     Key(keyboard::Event),
     Clicked,
     Unfocused,
+    Sock(sock::Event),
     Resized(pane_grid::ResizeEvent),
     Body(text_editor::Action),
 }
@@ -208,6 +236,7 @@ impl App {
             panes,
             body: text_editor::Content::new(),
             body_for: String::new(),
+            sock: Vec::new(),
         };
         (app, window::latest().map(Message::Window))
     }
@@ -219,7 +248,6 @@ impl App {
         }
     }
 
-    #[allow(clippy::unused_self, reason = "iced calls it with the state")]
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             time::every(POLL).map(|_| Message::Tick),
@@ -229,6 +257,7 @@ impl App {
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
                 _ => None,
             }),
+            Subscription::run_with(self.state_dir.clone(), sock::listen).map(Message::Sock),
         ])
     }
 
@@ -241,9 +270,23 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         let now = Instant::now();
         match message {
-            Message::Window(id) => self.window = id,
+            Message::Window(id) => {
+                self.window = id;
+                // After winit has made the app object: it panics if one exists before it.
+                #[cfg(target_os = "macos")]
+                dock_icon();
+            }
             Message::Clicked => self.keys = true,
             Message::Unfocused => self.keys = false,
+            Message::Sock(sock::Event::Arrived(a)) => {
+                self.sock.retain(|s| s.file.prompt.id != a.file.prompt.id);
+                self.sock.push(a);
+                return self.tick(now);
+            }
+            Message::Sock(sock::Event::Gone(id)) => {
+                self.sock.retain(|s| s.file.prompt.id != id);
+                return self.tick(now);
+            }
             Message::Resized(e) => self.panes.resize(e.split, e.ratio),
             Message::Body(action) => {
                 self.chime = None;
@@ -302,7 +345,10 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) -> Task<Message> {
-        let arrived = self.queue.set(dash::list_prompts(&self.state_dir), now);
+        let mut items = dash::list_prompts(&self.state_dir);
+        items.extend(self.sock.iter().map(|s| s.file.clone()));
+        items.sort_by(|a, b| (a.arrived_ms, &a.prompt.id).cmp(&(b.arrived_ms, &b.prompt.id)));
+        let arrived = self.queue.set(items, now);
         let mut task = Task::none();
         if arrived {
             self.chime = Some(Chime {
@@ -337,11 +383,20 @@ impl App {
         if !p.prompt.request.choices().contains(&choice) {
             return;
         }
-        if dash::write_answer(&self.state_dir, &p.prompt.id, &p.nonce, choice).is_some() {
+        let sent = match self
+            .sock
+            .iter()
+            .position(|s| s.file.prompt.id == p.prompt.id)
+        {
+            // Taken out either way: if its hook is gone, the next tick shows it expired.
+            Some(i) => self.sock.remove(i).reply.send(choice),
+            None => dash::write_answer(&self.state_dir, &p.prompt.id, &p.nonce, choice).is_some(),
+        };
+        if sent {
             self.error = None;
             self.queue.answered(choice, now);
         } else {
-            self.error = Some("Could not save the answer. Try again.".into());
+            self.error = Some("Could not send the answer.".into());
         }
     }
 

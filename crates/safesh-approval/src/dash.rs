@@ -1,8 +1,10 @@
 //! Files the hook and the `safesh-dash` app share, under `<state>/approvals-dash/`.
 //!
-//! The app holds an OS lock on `app.lock` while it runs. The hook writes `<id>.prompt.json`,
-//! and the app answers with `<id>.answer.json`, carrying the prompt's nonce. The state dir is
-//! on the deny-write list, so the agent's shell can't write answers.
+//! The app holds an OS lock on `app.lock` while it runs. On Unix it also listens on `dash.sock`:
+//! the hook sends one [`SockRequest`] line and waits on the connection for one [`SockAnswer`]
+//! line. Closing the connection means no answer. When the hook can't connect, it writes
+//! `<id>.prompt.json`, and the app answers with `<id>.answer.json`, carrying the prompt's nonce.
+//! The state dir is on the deny-write list, so the agent's shell can't write answers.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -34,6 +36,21 @@ pub struct PromptFile {
     pub deadline_ms: u64,
 }
 
+/// What the hook sends on the socket, as one JSON line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SockRequest {
+    pub prompt: Prompt,
+    /// When the hook stops waiting, in ms since the Unix epoch.
+    pub deadline_ms: u64,
+}
+
+/// What the app sends back on the socket, as one JSON line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SockAnswer {
+    pub choice: Choice,
+}
+
 #[derive(Serialize, Deserialize)]
 struct AnswerFile {
     nonce: String,
@@ -46,6 +63,12 @@ fn prompt_path(state_dir: &Path, id: &str) -> PathBuf {
 
 fn answer_path(state_dir: &Path, id: &str) -> PathBuf {
     dir(state_dir).join(format!("{id}.answer.json"))
+}
+
+/// Where the app listens on Unix.
+#[must_use]
+pub fn socket_path(state_dir: &Path) -> PathBuf {
+    dir(state_dir).join("dash.sock")
 }
 
 fn lock_path(state_dir: &Path) -> PathBuf {

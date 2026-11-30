@@ -25,6 +25,12 @@ Files live in `<state>/approvals-dash/`. The state dir is on the deny-write list
 
 - `app.lock`: the app holds an OS lock on it while running. The hook channel is available
   when the lock is held.
+- `dash.sock` (Unix only): the app listens here. The hook connects and sends one
+  `SockRequest` JSON line (prompt and deadline), then waits on the connection for one
+  `SockAnswer` line. Either side closing the connection means no answer: the app drops the
+  prompt, and the hook returns no answer without trying the files. The hook uses the files
+  below only when it can't connect or send. A socket path over the OS limit (about 104 bytes
+  on macOS) can't be bound, so a deep `SAFESH_STATE_DIR` means files only.
 - `<id>.prompt.json`: written by the hook. It holds the prompt, a nonce, the arrival time
   and the hook's deadline.
 - `<id>.answer.json`: written by the app with the nonce and the choice. The hook polls it,

@@ -124,7 +124,10 @@ safesh-dash
 
 The install puts it in `~/.cargo/bin`. Run the same install again to update it.
 
+On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.app`, so Spotlight and Launchpad can start it. The bundle runs the installed binary, so a later `cargo install` updates it too. The app sets its own Dock icon however it is started.
+
 - While it runs, every hook sends its prompt there first (channel `dashboard`). When it isn't running, prompts go to the other channels as before.
+- On macOS and Linux the hook hands the prompt over the dash's Unix socket and waits there for the answer, so it shows at once. If the hook can't connect, it uses files that the dash checks every 200ms. Windows always uses the files.
 - Prompts queue oldest first. The top one is open. Click another in the list, or use the arrow keys, to look at it.
 - Answered prompts, and prompts that expired unanswered, move to the History list below. Click one to see it and what happened. History is kept in memory only, so it is gone when you quit the app.
 - Drag the divider to resize the list. The command shows in a box where you can select and copy it.

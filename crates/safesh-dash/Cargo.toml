@@ -9,11 +9,25 @@ license.workspace = true
 name = "safesh-dash"
 path = "src/main.rs"
 
-[lints]
-workspace = true
+# The workspace lints, except unsafe code is denied, not forbidden: macOS has no safe call
+# that sets the Dock icon, so `dock_icon` allows it for that one call.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
 
 [dependencies]
 safesh-approval = { path = "../safesh-approval" }
 safesh-policy = { path = "../safesh-policy" }
 iced = { version = "0.14", features = ["tokio"] }
 serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
