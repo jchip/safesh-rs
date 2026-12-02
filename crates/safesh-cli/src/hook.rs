@@ -68,6 +68,10 @@ fn run_inner(agent: Agent, budget_sec: Option<u64>) -> u8 {
         trace::event("error", json!({ "msg": format!("cannot read stdin: {e}") }));
         return 2;
     }
+    let budget = Duration::from_secs(budget_sec.unwrap_or_else(|| default_budget(agent)));
+    if agent == Agent::Claude && crate::permission::is_permission_request(&stdin) {
+        return crate::permission::run(&stdin, budget);
+    }
     let input = match parse_input(agent, &stdin) {
         Ok(Some(i)) => i,
         Ok(None) => return emit(agent, None, &Outcome::Passthrough),
@@ -91,10 +95,7 @@ fn run_inner(agent: Agent, budget_sec: Option<u64>) -> u8 {
     if input.hook_event_name.as_deref() == Some("PermissionRequest") {
         return permission_request(&input);
     }
-    let budget = Some(Duration::from_secs(
-        budget_sec.unwrap_or_else(|| default_budget(agent)),
-    ));
-    let outcome = match decide(agent, &input, budget) {
+    let outcome = match decide(agent, &input, Some(budget)) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("safesh hook: {e}");
@@ -232,6 +233,7 @@ fn ask_user(ctx: &Context, ask: &Ask, budget: Duration) -> Option<Choice> {
         cwd: ctx.base_cwd.to_string_lossy().into_owned(),
         request: ask.request.clone(),
         tmux: approval::tmux_location(&env),
+        session: ctx.session_id.clone(),
     };
     let timing = approval::Timing {
         show: ctx.approval.timeout,
@@ -277,6 +279,7 @@ fn answered(
     let what = match &ask.request {
         Request::Command { commands, .. } => commands.join(", "),
         Request::Path { path, .. } => path.clone(),
+        Request::Tool { .. } => unreachable!("safesh never asks about a tool call"),
     };
     let scope = match choice {
         Choice::Deny => {
@@ -315,6 +318,7 @@ fn answered(
                 scope,
             )
         }
+        Request::Tool { .. } => unreachable!("safesh never asks about a tool call"),
     };
     let done = saved
         .and_then(|_| once::write(&host.state_dir, &ask.pending_id, &grant))

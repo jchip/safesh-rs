@@ -365,6 +365,7 @@ mod windows_tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         }
     }
 
@@ -499,6 +500,7 @@ mod tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         }
     }
 
@@ -512,6 +514,7 @@ mod tests {
                 command: Some("cat /etc/x".into()),
             },
             tmux: None,
+            session: None,
         }
     }
 

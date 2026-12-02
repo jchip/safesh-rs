@@ -133,6 +133,7 @@ mod tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
         (t, env, prompt)
     }

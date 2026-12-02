@@ -35,6 +35,32 @@ enum Pick {
     Done(u64),
 }
 
+/// One agent session's tab.
+pub struct Tab {
+    pub key: String,
+    pub label: String,
+    pub waiting: usize,
+}
+
+/// The tab a prompt goes in: its agent session, or `""` when the hook sent none.
+#[must_use]
+pub fn session_key(p: &PromptFile) -> &str {
+    p.prompt.session.as_deref().unwrap_or("")
+}
+
+/// The tmux pane or the directory name, then the start of the session id.
+fn tab_label(p: &PromptFile) -> String {
+    let Some(session) = &p.prompt.session else {
+        return "Other".into();
+    };
+    let place = p.prompt.tmux.clone().unwrap_or_else(|| {
+        let cwd = p.prompt.cwd.trim_end_matches('/');
+        cwd.rsplit('/').next().unwrap_or(cwd).to_string()
+    });
+    let short: String = session.chars().take(6).collect();
+    format!("{place} · {short}")
+}
+
 /// What the detail pane shows.
 pub enum Shown<'a> {
     Waiting(&'a PromptFile),
@@ -51,6 +77,12 @@ pub struct Queue {
     shown: Option<Pick>,
     shown_at: Instant,
     next_key: u64,
+    /// The session tab shown. `None` is the all-sessions view.
+    pub tab: Option<String>,
+    /// The prompt open on the review screen of the all-sessions view.
+    reviewing: Option<String>,
+    /// Session keys in the order they first showed up.
+    sessions: Vec<String>,
 }
 
 impl Queue {
@@ -63,20 +95,123 @@ impl Queue {
             shown: None,
             shown_at: now,
             next_key: 0,
+            tab: None,
+            reviewing: None,
+            sessions: Vec::new(),
         }
     }
 
+    #[must_use]
+    pub fn in_tab(&self, p: &PromptFile) -> bool {
+        self.tab.as_deref().is_none_or(|t| session_key(p) == t)
+    }
+
+    /// Tabs of sessions that have a prompt waiting or in the history.
+    #[must_use]
+    pub fn tabs(&self) -> Vec<Tab> {
+        self.sessions
+            .iter()
+            .filter_map(|k| {
+                let mine = |p: &&PromptFile| session_key(p) == k;
+                let latest = self
+                    .items
+                    .iter()
+                    .rev()
+                    .find(mine)
+                    .or_else(|| self.history.iter().map(|d| &d.file).find(mine))?;
+                Some(Tab {
+                    key: k.clone(),
+                    label: tab_label(latest),
+                    waiting: self.items.iter().filter(mine).count(),
+                })
+            })
+            .collect()
+    }
+
+    /// Shows one session's prompts, or the all-sessions view with `None`.
+    pub fn set_tab(&mut self, tab: Option<String>, now: Instant) {
+        self.tab = tab;
+        self.picked = None;
+        self.reviewing = None;
+        self.sync(now);
+    }
+
+    /// Waiting prompt ids of the all-sessions view, grouped by session as it lists them.
+    #[must_use]
+    pub fn grouped(&self) -> Vec<&str> {
+        self.sessions
+            .iter()
+            .flat_map(|k| self.items.iter().filter(move |p| session_key(p) == k))
+            .map(|p| p.prompt.id.as_str())
+            .collect()
+    }
+
+    /// The highlighted entry of the all-sessions view: the user's pick, or the first one.
+    #[must_use]
+    pub fn selected(&self) -> Option<&str> {
+        let grouped = self.grouped();
+        match &self.picked {
+            Some(Pick::Waiting(id)) if grouped.contains(&id.as_str()) => Some(id.as_str()),
+            _ => grouped.first().copied(),
+        }
+    }
+
+    /// Whether the all-sessions view shows a prompt's review screen.
+    #[must_use]
+    pub fn is_reviewing(&self) -> bool {
+        self.tab.is_none() && self.shown_pick().is_some()
+    }
+
+    /// Opens the review screen of the all-sessions view for this waiting prompt.
+    pub fn review(&mut self, id: &str, now: Instant) {
+        if self.tab.is_none() && self.find(id).is_some() {
+            self.picked = Some(Pick::Waiting(id.to_string()));
+            self.reviewing = Some(id.to_string());
+            self.sync(now);
+        }
+    }
+
+    /// Leaves the review screen without an answer.
+    pub fn back(&mut self, now: Instant) {
+        self.reviewing = None;
+        self.sync(now);
+    }
+
+    /// When the tab has nothing waiting, moves to the tab of the oldest waiting prompt.
+    fn follow(&mut self) {
+        if self.tab.is_some()
+            && !self.items.iter().any(|p| self.in_tab(p))
+            && let Some(p) = self.items.first()
+        {
+            self.tab = Some(session_key(p).to_string());
+            self.picked = None;
+        }
+    }
+
+    /// The entry exists and is in the tab shown.
     fn valid(&self, p: &Pick) -> bool {
         match p {
-            Pick::Waiting(id) => self.find(id).is_some(),
-            Pick::Done(key) => self.history.iter().any(|d| d.key == *key),
+            Pick::Waiting(id) => self.find(id).is_some_and(|f| self.in_tab(f)),
+            Pick::Done(key) => self
+                .history
+                .iter()
+                .any(|d| d.key == *key && self.in_tab(&d.file)),
         }
     }
 
     fn shown_pick(&self) -> Option<Pick> {
+        // The all-sessions view shows a prompt only on its review screen.
+        if self.tab.is_none() {
+            return self
+                .reviewing
+                .clone()
+                .filter(|id| self.find(id).is_some())
+                .map(Pick::Waiting);
+        }
         self.picked.clone().filter(|p| self.valid(p)).or_else(|| {
             self.items
-                .first()
+                .iter()
+                .find(|p| self.in_tab(p))
                 .map(|p| Pick::Waiting(p.prompt.id.clone()))
         })
     }
@@ -131,9 +266,18 @@ impl Queue {
                 self.record(p, Outcome::Expired);
             }
         }
+        for p in &self.items {
+            let k = session_key(p);
+            if !self.sessions.iter().any(|s| s == k) {
+                self.sessions.push(k.to_string());
+            }
+        }
         // A new prompt takes the screen from a past one, not from a waiting one the user picked.
-        if arrived && matches!(self.picked, Some(Pick::Done(_))) {
-            self.picked = None;
+        if arrived {
+            if matches!(self.picked, Some(Pick::Done(_))) {
+                self.picked = None;
+            }
+            self.follow();
         }
         self.sync(now);
         arrived
@@ -154,13 +298,33 @@ impl Queue {
         }
     }
 
-    /// Moves `delta` places through the waiting list, then the history (up when negative).
+    /// Moves `delta` places through the waiting list, then the history (up when negative). In
+    /// the all-sessions view it moves the highlight, and does nothing on the review screen.
     pub fn step(&mut self, delta: isize, now: Instant) {
+        if self.tab.is_none() {
+            if self.reviewing.is_none() {
+                let grouped = self.grouped();
+                if let Some(i) = self
+                    .selected()
+                    .and_then(|s| grouped.iter().position(|g| *g == s))
+                {
+                    let j = i.saturating_add_signed(delta).min(grouped.len() - 1);
+                    self.picked = Some(Pick::Waiting(grouped[j].to_string()));
+                }
+            }
+            return;
+        }
         let all: Vec<Pick> = self
             .items
             .iter()
+            .filter(|p| self.in_tab(p))
             .map(|p| Pick::Waiting(p.prompt.id.clone()))
-            .chain(self.history.iter().map(|d| Pick::Done(d.key)))
+            .chain(
+                self.history
+                    .iter()
+                    .filter(|d| self.in_tab(&d.file))
+                    .map(|d| Pick::Done(d.key)),
+            )
             .collect();
         let Some(i) = self
             .shown_pick()
@@ -184,6 +348,8 @@ impl Queue {
             self.record(p, Outcome::Answered(choice));
         }
         self.picked = None;
+        self.reviewing = None;
+        self.follow();
         self.sync(now);
     }
 
@@ -221,11 +387,26 @@ mod tests {
                     command: None,
                 },
                 tmux: None,
+                session: None,
             },
             nonce: "n".into(),
             arrived_ms,
             deadline_ms: u64::MAX,
         }
+    }
+
+    fn in_session(id: &str, arrived_ms: u64, session: &str) -> PromptFile {
+        let mut p = pf(id, arrived_ms);
+        p.prompt.session = Some(session.into());
+        p.prompt.cwd = format!("/dev/{session}-proj");
+        p
+    }
+
+    /// A queue on the tab of prompts with no session, where the top prompt opens by itself.
+    fn tabbed(t: Instant) -> Queue {
+        let mut q = Queue::new(t);
+        q.tab = Some(String::new());
+        q
     }
 
     fn open_id(q: &Queue) -> Option<&str> {
@@ -242,7 +423,7 @@ mod tests {
     #[test]
     fn top_is_open_until_the_user_picks() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         assert!(q.set(vec![pf("a", 1), pf("b", 2)], t));
         assert_eq!(open_id(&q), Some("a"));
         q.pick("b", t);
@@ -256,7 +437,7 @@ mod tests {
     #[test]
     fn gone_prompt_is_kept_as_expired() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1), pf("b", 2)], t);
         q.pick("b", t);
         q.set(vec![pf("a", 1)], t);
@@ -267,7 +448,7 @@ mod tests {
     #[test]
     fn answered_prompts_go_to_history_newest_first() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1), pf("b", 2), pf("c", 3)], t);
         q.pick("b", t);
         q.answered(Choice::Deny, t);
@@ -289,7 +470,7 @@ mod tests {
     #[test]
     fn a_past_prompt_shown_can_not_be_answered() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1), pf("b", 2)], t);
         q.answered(Choice::Once, t);
         let key = q.history[0].key;
@@ -304,7 +485,7 @@ mod tests {
     #[test]
     fn arrival_leaves_history_for_the_top_prompt() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1)], t);
         q.answered(Choice::Once, t);
         q.pick_done(q.history[0].key, t);
@@ -315,7 +496,7 @@ mod tests {
     #[test]
     fn step_walks_waiting_then_history() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1), pf("b", 2)], t);
         q.answered(Choice::Once, t);
         q.set(vec![pf("b", 2), pf("c", 3)], t);
@@ -332,7 +513,7 @@ mod tests {
     #[test]
     fn arm_delay_restarts_when_the_shown_entry_changes() {
         let t = Instant::now();
-        let mut q = Queue::new(t);
+        let mut q = tabbed(t);
         q.set(vec![pf("a", 1), pf("b", 2)], t);
         assert!(!q.armed(t));
         let later = t + ARM_DELAY;
@@ -350,5 +531,104 @@ mod tests {
         q.rearm(t2 + ARM_DELAY * 2);
         assert!(!q.armed(t2 + ARM_DELAY * 2));
         assert!(q.armed(t2 + ARM_DELAY * 3));
+    }
+
+    #[test]
+    fn tabs_split_prompts_by_session() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(
+            vec![
+                in_session("a", 1, "s1"),
+                in_session("b", 2, "s2"),
+                pf("c", 3),
+            ],
+            t,
+        );
+        let tabs: Vec<_> = q
+            .tabs()
+            .iter()
+            .map(|t| (t.label.clone(), t.waiting))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                ("s1-proj · s1".to_string(), 1),
+                ("s2-proj · s2".to_string(), 1),
+                ("Other".to_string(), 1)
+            ]
+        );
+        q.set_tab(Some("s2".into()), t);
+        assert_eq!(open_id(&q), Some("b"));
+        // Entries of another tab can't be picked or stepped to.
+        q.pick("a", t);
+        assert_eq!(open_id(&q), Some("b"));
+        q.step(-1, t);
+        assert_eq!(open_id(&q), Some("b"));
+        q.set_tab(None, t);
+        assert_eq!(open_id(&q), None);
+        assert_eq!(q.selected(), Some("a"));
+    }
+
+    #[test]
+    fn all_sessions_view_answers_only_on_the_review_screen() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(
+            vec![
+                in_session("a", 1, "s1"),
+                in_session("b", 2, "s2"),
+                in_session("c", 3, "s1"),
+            ],
+            t,
+        );
+        // Grouped by session, then by arrival.
+        assert_eq!(q.grouped(), ["a", "c", "b"]);
+        assert!(!q.is_reviewing());
+        q.answered(Choice::Once, t);
+        assert_eq!(q.items.len(), 3, "nothing is open, so nothing is answered");
+        q.step(1, t);
+        assert_eq!(q.selected(), Some("c"));
+        q.review("c", t);
+        assert!(q.is_reviewing());
+        assert_eq!(open_id(&q), Some("c"));
+        q.step(1, t);
+        assert_eq!(
+            open_id(&q),
+            Some("c"),
+            "arrows don't move off the review screen"
+        );
+        q.back(t);
+        assert!(!q.is_reviewing());
+        assert_eq!(q.items.len(), 3);
+        q.review("b", t);
+        q.answered(Choice::Deny, t);
+        assert!(!q.is_reviewing(), "back to the list after an answer");
+        assert_eq!(q.tab, None);
+        assert_eq!(q.grouped(), ["a", "c"]);
+        // A prompt whose hook gives up closes its review screen.
+        q.review("a", t);
+        q.set(vec![in_session("c", 3, "s1")], t);
+        assert!(!q.is_reviewing());
+    }
+
+    #[test]
+    fn an_empty_tab_follows_waiting_prompts() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(vec![in_session("a", 1, "s1"), in_session("b", 2, "s2")], t);
+        q.set_tab(Some("s1".into()), t);
+        q.answered(Choice::Once, t);
+        assert_eq!(q.tab.as_deref(), Some("s2"));
+        assert_eq!(open_id(&q), Some("b"));
+        q.answered(Choice::Once, t);
+        assert_eq!(q.tab.as_deref(), Some("s2"), "nothing waits anywhere: stay");
+        // A tab the user picks stays put until something arrives.
+        q.set_tab(Some("s1".into()), t);
+        q.set(vec![], t);
+        assert_eq!(q.tab.as_deref(), Some("s1"));
+        q.set(vec![in_session("c", 3, "s3")], t);
+        assert_eq!(q.tab.as_deref(), Some("s3"));
+        assert_eq!(open_id(&q), Some("c"));
     }
 }

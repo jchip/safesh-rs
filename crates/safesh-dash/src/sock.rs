@@ -160,6 +160,7 @@ mod tests {
                     command: None,
                 },
                 tmux: None,
+                session: None,
             },
             deadline_ms: dash::now_ms() + 60_000,
         };

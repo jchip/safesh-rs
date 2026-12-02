@@ -102,39 +102,43 @@ fn is_our_hook(cmd: &str) -> bool {
     cmd.contains(" hook claude") && !is_ts_hook(cmd)
 }
 
-/// Claude Code `settings.json`: a `PreToolUse` entry for Bash.
+/// Claude Code `settings.json`: a `PreToolUse` entry for Bash, and a `PermissionRequest` entry
+/// for every tool that sends Claude's own prompts to `safesh-dash`.
 fn claude(path: &Path, exe: &str, dry_run: bool) -> Result<String, String> {
     let mut settings = read_json(path)?;
-    let pre = settings
+    let hooks = settings
         .as_object_mut()
         .ok_or("settings.json is not an object")?
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or("hooks is not an object")?
-        .entry("PreToolUse")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("hooks.PreToolUse is not an array")?;
-    // Drop any TS safesh hook and any earlier safesh-rs entry, then add the new one.
+        .ok_or("hooks is not an object")?;
     let mut replaced_ts = false;
-    for m in pre.iter_mut() {
-        if let Some(hooks) = m["hooks"].as_array_mut() {
-            hooks.retain(|h| {
-                let Some(c) = h["command"].as_str() else {
-                    return true;
-                };
-                let ts = is_ts_hook(c);
-                replaced_ts |= ts;
-                !(ts || is_our_hook(c))
-            });
+    for (event, matcher) in [("PreToolUse", "Bash"), ("PermissionRequest", "*")] {
+        let list = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or(format!("hooks.{event} is not an array"))?;
+        // Drop any TS safesh hook and any earlier safesh-rs entry, then add the new one.
+        for m in list.iter_mut() {
+            if let Some(hooks) = m["hooks"].as_array_mut() {
+                hooks.retain(|h| {
+                    let Some(c) = h["command"].as_str() else {
+                        return true;
+                    };
+                    let ts = is_ts_hook(c);
+                    replaced_ts |= ts;
+                    !(ts || is_our_hook(c))
+                });
+            }
         }
+        list.retain(|m| m["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+        list.push(json!({
+            "matcher": matcher,
+            "hooks": [{ "type": "command", "command": hook_command(exe, "claude"), "timeout": PRE_TOOL_TIMEOUT }]
+        }));
     }
-    pre.retain(|m| m["hooks"].as_array().is_none_or(|h| !h.is_empty()));
-    pre.push(json!({
-        "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": hook_command(exe, "claude"), "timeout": PRE_TOOL_TIMEOUT }]
-    }));
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n";
     write_file(path, &text, dry_run).map(|m| with_ts_note(m, replaced_ts))
 }
@@ -282,6 +286,29 @@ mod tests {
         let h = &pre[0]["hooks"][0];
         assert_eq!(h["command"], "'/x/safesh' hook claude --budget-sec 590");
         assert_eq!(h["timeout"], 600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_adds_permission_request_once_and_keeps_others() {
+        let dir = tmp("perm-claude");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"other-tool"}]}]}}"#,
+        )
+        .unwrap();
+        claude(&path, "/x/safesh", false).unwrap();
+        claude(&path, "/y/safesh", false).unwrap();
+        let v = read_json(&path).unwrap();
+        let perm = v["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(perm.len(), 2, "{v}");
+        assert_eq!(perm[0]["hooks"][0]["command"], "other-tool");
+        assert_eq!(perm[1]["matcher"], "*");
+        let h = &perm[1]["hooks"][0];
+        assert_eq!(h["command"], "'/y/safesh' hook claude --budget-sec 590");
+        assert_eq!(h["timeout"], 600);
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1, "{v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

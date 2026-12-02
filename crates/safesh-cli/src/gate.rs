@@ -198,6 +198,7 @@ impl PolicyGate {
             cwd: ctx.base_cwd.to_string_lossy().into_owned(),
             request: ask.request.clone(),
             tmux: approval::tmux_location(&env),
+            session: ctx.session_id.clone(),
         };
         let timing = approval::Timing {
             show: wait,
@@ -234,6 +235,7 @@ impl PolicyGate {
         let what = match &ask.request {
             Request::Command { commands, .. } => commands.join(", "),
             Request::Path { path, .. } => path.clone(),
+            Request::Tool { .. } => unreachable!("safesh never asks about a tool call"),
         };
         let scope = match choice {
             Choice::Deny => return Err(format!("[SAFESH] DENIED by the user: {what}")),
@@ -259,6 +261,7 @@ impl PolicyGate {
                 let (r, w) = (&grant.read, &grant.write);
                 save_path_grant(host, r, w, &ctx.project_dir, session, scope)
             }
+            Request::Tool { .. } => unreachable!("safesh never asks about a tool call"),
         };
         let next = saved
             .and_then(|_| ctx.with_grant(grant))

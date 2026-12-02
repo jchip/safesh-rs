@@ -8,6 +8,7 @@ mod gate;
 mod hook;
 mod install;
 mod messages;
+mod permission;
 mod retry;
 mod trace;
 

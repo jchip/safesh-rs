@@ -1,6 +1,6 @@
 # Approval dashboard plan
 
-Status: built, 2026-11-29. macOS first. Steps 1-4 done.
+Status: built, 2026-11-29. macOS first. Steps 1-4 done. Claude prompts and session tabs added 2026-12-02.
 
 ## Goal
 
@@ -49,3 +49,31 @@ sound, so the hook doesn't chime for this channel.
 3. App crate `safesh-dash` (iced). Queue model, selection, arm delay, keys 1-5, sound,
    raise and focus. Check: model unit tests, then a real run with `approve-ask`.
 4. README section on running the dashboard.
+
+## Claude Code prompts and session tabs (2026-12-02)
+
+Claude Code's `PermissionRequest` hook runs whenever Claude is about to show a permission
+dialog. `safesh install claude` adds it with matcher `*`, running `safesh hook claude`.
+Tested with Claude Code 2.1.334:
+
+- The hook gets `session_id`, `cwd`, `permission_mode`, `tool_name`, `tool_input` and
+  `permission_suggestions`.
+- Claude shows its terminal prompt while the hook runs. The first answer wins. When the
+  terminal answers first, Claude kills the hook, so the dash sees the socket close.
+- No hook output leaves the terminal prompt in place. With `-p`, that means a denial.
+- The folder-trust dialog shows before any hook and isn't covered. In auto mode the
+  classifier decides most calls, so the hook runs only when a dialog would show.
+- `--permission-prompt-tool` and `--permission-prompts` work only with `--print`. The hook
+  is the only way to reach the interactive prompt.
+
+Protocol: `Request::Tool { tool, detail, remember }` carries any tool. `detail` is the Bash
+command, or the input as pretty JSON, cut at 32K chars. `remember` is set when Claude sent
+suggestions, and then "Allow for session" is offered. It returns the suggestions as
+`updatedPermissions` with `destination: "session"`. `Prompt.session` carries the agent's
+session id; safesh's own prompts send it too. An older dash can't parse a tool request and
+closes the connection, so Claude falls back to the terminal prompt.
+
+The dash opens on **All sessions**: waiting prompts grouped by session, with a review
+screen per prompt (double-click or Enter; Back or Esc leaves without an answer). Each
+session has a tab with the list and detail layout, filtered to that session.
+

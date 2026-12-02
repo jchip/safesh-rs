@@ -921,6 +921,8 @@ impl Channel for ToaChannel {
                 let outcome = send_path_request(&disco, &req)?;
                 Some(outcome.into_choice(*op))
             }
+            // Only the dashboard shows Claude's own tool prompts.
+            Request::Tool { .. } => None,
         }
     }
 }
@@ -1471,6 +1473,7 @@ mod tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
 
         let choice = channel.ask(&env, &prompt, Instant::now() + Duration::from_secs(5));
@@ -1549,6 +1552,7 @@ mod tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
         let choice = with_test_env(env.clone(), || {
             channel.ask(&env, &prompt, Instant::now() + Duration::from_secs(5))
@@ -1574,6 +1578,7 @@ mod tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         }
     }
 

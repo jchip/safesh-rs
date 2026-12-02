@@ -278,6 +278,7 @@ mod tests {
                 command: Some(command.into()),
             },
             tmux: None,
+            session: None,
         }
     }
 
@@ -339,6 +340,7 @@ mod tests {
                 command: Some("node scripts/build.js --prod".into()),
             },
             tmux: None,
+            session: None,
         };
         let s = screen(&p);
         assert_eq!(s[0], "  node");

@@ -26,6 +26,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
     },
+    /// A Claude Code permission prompt for any tool, sent by its `PermissionRequest` hook.
+    Tool {
+        tool: String,
+        /// The tool's input as text: the command for Bash, else pretty JSON.
+        detail: String,
+        /// Claude offered rules that stop it asking again, so "Allow for session" is offered.
+        remember: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +46,9 @@ pub struct Prompt {
     /// The agent's tmux pane as `session:window (name)`, so the user knows who is asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux: Option<String>,
+    /// The agent's session id. The app shows each session's prompts in its own tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +74,8 @@ impl Request {
                 Choice::Deny,
             ],
             Self::Path { .. } => &[Choice::Once, Choice::Session, Choice::Project, Choice::Deny],
+            Self::Tool { remember: true, .. } => &[Choice::Once, Choice::Session, Choice::Deny],
+            Self::Tool { .. } => &[Choice::Once, Choice::Deny],
         }
     }
 
@@ -76,6 +89,7 @@ impl Request {
                 ..
             } => "safesh: allow reading this path?",
             Self::Path { .. } => "safesh: allow writing this path?",
+            Self::Tool { .. } => "Claude: allow this tool call?",
         }
     }
 }
@@ -131,6 +145,7 @@ pub fn body_lines(prompt: &Prompt) -> Vec<String> {
             v.extend(command.iter().map(|c| format!("command: {c}")));
             v
         }
+        Request::Tool { tool, detail, .. } => vec![format!("tool: {tool}"), detail.clone()],
     };
     let mut out: Vec<String> = items
         .iter()

@@ -266,6 +266,15 @@ pub fn ask_with(
     None
 }
 
+/// Asks only the `safesh-dash` app. `None` when it isn't running or gives no answer.
+pub fn ask_dash(env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+    let app = dash::Dash;
+    if !app.available(env) {
+        return None;
+    }
+    app.ask(env, prompt, deadline)
+}
+
 /// `safesh approve-ask`: shows one prompt and prints the choice. For manual and integration
 /// tests only. It grants nothing, so `bin_dirs` may be overridden here.
 pub fn cli_ask(
@@ -289,6 +298,7 @@ pub fn cli_ask(
             .unwrap_or_default(),
         request,
         tmux: tmux::location(&env),
+        session: None,
     };
     match ask_user(channels, &env, &prompt, timing, &Sound::default()) {
         Some(c) => println!("{c:?}"),
@@ -357,6 +367,7 @@ mod order_tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
         let timing = Timing {
             show: Duration::from_secs(5),
@@ -452,6 +463,7 @@ mod order_tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
         let timing = Timing {
             show: Duration::from_secs(5),
@@ -533,6 +545,7 @@ mod order_tests {
                 command: None,
             },
             tmux: None,
+            session: None,
         };
         let timing = Timing {
             show: Duration::from_millis(40),

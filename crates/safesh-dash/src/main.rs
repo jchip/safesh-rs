@@ -1,8 +1,9 @@
 //! `safesh-dash`: one window that queues safesh approval prompts, oldest first.
 //!
 //! While it runs, hooks send prompts here (channel `dashboard`), over its socket on Unix or
-//! through files. The top prompt is open, and
-//! any other can be picked from the list. A sound plays when a prompt arrives and repeats while
+//! through files. The first tab lists every session's waiting prompts; double-click one, or
+//! press Enter, to review and answer it. Each session also has its own tab, where the top prompt
+//! is open and any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
 //! can't answer.
@@ -21,7 +22,8 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::widget::text::Wrapping;
 use iced::widget::text_editor::{self, Binding};
 use iced::widget::{
-    button, column, container, pane_grid, row, rule, scrollable, space, text, text_editor as editor,
+    button, column, container, mouse_area, pane_grid, row, rule, scrollable, space, text,
+    text_editor as editor,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Font, Size, Subscription, Task, Theme, font, time, window,
@@ -32,7 +34,7 @@ use safesh_policy::config::{Config, Sound, get_global_config_json_path};
 use safesh_policy::host::HostEnv;
 use safesh_policy::state::pending::PathOperation;
 
-use queue::{Done, Outcome, Queue, Shown};
+use queue::{Done, Outcome, Queue, Shown, session_key};
 
 const POLL: Duration = Duration::from_millis(200);
 const CHIME_EVERY: Duration = Duration::from_secs(5);
@@ -210,6 +212,10 @@ enum Message {
     Tick,
     Pick(String),
     PickDone(u64),
+    /// Shows one session's tab, or the all-sessions view with `None`.
+    Tab(Option<String>),
+    Review(String),
+    Back,
     Answer(Choice),
     Key(keyboard::Event),
     Clicked,
@@ -303,6 +309,15 @@ impl App {
                 self.chime = None;
                 self.queue.pick_done(key, now);
             }
+            Message::Tab(tab) => {
+                self.chime = None;
+                self.queue.set_tab(tab, now);
+            }
+            Message::Review(id) => {
+                self.chime = None;
+                self.queue.review(&id, now);
+            }
+            Message::Back => self.queue.back(now),
             Message::Answer(choice) => {
                 self.chime = None;
                 self.answer(choice, now);
@@ -314,6 +329,12 @@ impl App {
                 match key.as_ref() {
                     Key::Named(Named::ArrowUp) => self.queue.step(-1, now),
                     Key::Named(Named::ArrowDown) => self.queue.step(1, now),
+                    Key::Named(Named::Enter) if self.queue.tab.is_none() => {
+                        if let Some(id) = self.queue.selected().map(str::to_string) {
+                            self.queue.review(&id, now);
+                        }
+                    }
+                    Key::Named(Named::Escape) => self.queue.back(now),
                     Key::Character(c) if self.keys => {
                         let choice = self.queue.open().and_then(|p| {
                             let n: usize = c.parse().ok()?;
@@ -401,24 +422,110 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let grid = pane_grid(&self.panes, |_, pane, _| {
-            pane_grid::Content::new(match pane {
-                Pane::List => self.list(),
-                Pane::Detail => self.detail(),
+        let body = if self.queue.tab.is_some() {
+            let grid = pane_grid(&self.panes, |_, pane, _| {
+                pane_grid::Content::new(match pane {
+                    Pane::List => self.list(),
+                    Pane::Detail => self.detail(),
+                })
             })
-        })
-        .spacing(1)
-        .min_size(200)
-        .on_resize(8, Message::Resized);
-        // The 1px gap between the panes shows this background, which draws the divider.
-        container(grid)
-            .style(|t: &Theme| container::background(t.extended_palette().background.strong.color))
-            .into()
+            .spacing(1)
+            .min_size(200)
+            .on_resize(8, Message::Resized);
+            // The 1px gap between the panes shows this background, which draws the divider.
+            container(grid)
+                .style(|t: &Theme| {
+                    container::background(t.extended_palette().background.strong.color)
+                })
+                .into()
+        } else if self.queue.is_reviewing() {
+            self.review()
+        } else {
+            self.overview()
+        };
+        column![self.tab_bar(), rule::horizontal(1), body].into()
+    }
+
+    /// "All sessions", then one tab per session, each with its count of waiting prompts.
+    fn tab_bar(&self) -> Element<'_, Message> {
+        let all = tab_button(
+            "All sessions".into(),
+            self.queue.items.len(),
+            self.queue.tab.is_none(),
+            Message::Tab(None),
+        );
+        let tabs = self.queue.tabs().into_iter().map(|t| {
+            let selected = self.queue.tab.as_deref() == Some(t.key.as_str());
+            tab_button(t.label, t.waiting, selected, Message::Tab(Some(t.key)))
+        });
+        let bar = row![all].extend(tabs).spacing(4).padding([6, 10]);
+        container(scrollable(bar).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(4).scroller_width(4),
+        )))
+        .width(Fill)
+        .style(|t: &Theme| container::background(t.extended_palette().background.weakest.color))
+        .into()
+    }
+
+    /// The all-sessions view: each session with its waiting prompts. Nothing answers here.
+    fn overview(&self) -> Element<'_, Message> {
+        let groups: Vec<_> = self
+            .queue
+            .tabs()
+            .into_iter()
+            .filter(|t| t.waiting > 0)
+            .collect();
+        if groups.is_empty() {
+            return nothing_waiting();
+        }
+        let selected = self.queue.selected();
+        let mut col = column![].spacing(16);
+        for t in groups {
+            let entries = self
+                .queue
+                .items
+                .iter()
+                .filter(|p| session_key(p) == t.key)
+                .map(|p| {
+                    let sub = text(format!("{} · {}", ago(p.arrived_ms), p.prompt.cwd))
+                        .size(11)
+                        .style(text::secondary);
+                    let id = &p.prompt.id;
+                    mouse_area(entry(summary(p), sub.into(), selected == Some(id.as_str())))
+                        .on_press(Message::Pick(id.clone()))
+                        .on_double_click(Message::Review(id.clone()))
+                        .into()
+                });
+            col = col.push(
+                column![section(t.label, t.waiting)]
+                    .extend(entries)
+                    .spacing(2),
+            );
+        }
+        col = col.push(
+            text("Double-click a prompt, or press Enter, to review it")
+                .size(12)
+                .style(text::secondary),
+        );
+        page(col, 900.0)
+    }
+
+    /// One prompt of the all-sessions view, with its choices and a way back.
+    fn review(&self) -> Element<'_, Message> {
+        let Some(Shown::Waiting(p)) = self.queue.shown() else {
+            return self.overview();
+        };
+        let back = button(text("← Back").size(13))
+            .padding([6, 12])
+            .style(quiet_button)
+            .on_press(Message::Back);
+        page(column![back, self.waiting_detail(p)].spacing(16), 820.0)
     }
 
     fn list(&self) -> Element<'_, Message> {
         let open_id = self.queue.open().map(|p| p.prompt.id.as_str());
-        let waiting = self.queue.items.iter().map(|p| {
+        let mine = |p: &PromptFile| self.queue.in_tab(p);
+        let waiting = self.queue.items.iter().filter(|p| mine(p)).map(|p| {
             let sub = text(format!("{} · {}", ago(p.arrived_ms), place(p)))
                 .size(11)
                 .style(text::secondary);
@@ -429,34 +536,41 @@ impl App {
                 Message::Pick(p.prompt.id.clone()),
             )
         });
-        let past = self.queue.history.iter().map(|d| {
-            let sub = row![
-                text(outcome(d.outcome))
-                    .size(11)
-                    .font(BOLD)
-                    .style(move |t| outcome_text(t, d.outcome)),
-                text(format!("· {}", ago(d.at_ms)))
-                    .size(11)
-                    .style(text::secondary),
-            ]
-            .spacing(4);
-            item(
-                summary(&d.file),
-                sub.into(),
-                self.queue.is_shown_done(d.key),
-                Message::PickDone(d.key),
-            )
-        });
-        let mut col = column![section("Waiting", self.queue.items.len())].spacing(2);
-        col = if self.queue.items.is_empty() {
+        let past = self
+            .queue
+            .history
+            .iter()
+            .filter(|d| mine(&d.file))
+            .map(|d| {
+                let sub = row![
+                    text(outcome(d.outcome))
+                        .size(11)
+                        .font(BOLD)
+                        .style(move |t| outcome_text(t, d.outcome)),
+                    text(format!("· {}", ago(d.at_ms)))
+                        .size(11)
+                        .style(text::secondary),
+                ]
+                .spacing(4);
+                item(
+                    summary(&d.file),
+                    sub.into(),
+                    self.queue.is_shown_done(d.key),
+                    Message::PickDone(d.key),
+                )
+            });
+        let n_waiting = self.queue.items.iter().filter(|p| mine(p)).count();
+        let n_past = self.queue.history.iter().filter(|d| mine(&d.file)).count();
+        let mut col = column![section("Waiting", n_waiting)].spacing(2);
+        col = if n_waiting == 0 {
             col.push(empty_note("Nothing waiting"))
         } else {
             col.extend(waiting)
         };
         col = col
             .push(container(rule::horizontal(1)).padding([10, 4]))
-            .push(section("History", self.queue.history.len()));
-        col = if self.queue.history.is_empty() {
+            .push(section("History", n_past));
+        col = if n_past == 0 {
             col.push(empty_note("Answered prompts show here"))
         } else {
             col.extend(past)
@@ -472,29 +586,9 @@ impl App {
         let content = match self.queue.shown() {
             Some(Shown::Waiting(p)) => self.waiting_detail(p),
             Some(Shown::Done(d)) => self.done_detail(d),
-            None => {
-                return container(
-                    column![
-                        text("No prompts waiting").size(20).font(BOLD),
-                        text("New prompts show up here, and the window comes to the front.")
-                            .size(13)
-                            .style(text::secondary),
-                    ]
-                    .spacing(6)
-                    .align_x(Center),
-                )
-                .center(Fill)
-                .style(|t: &Theme| {
-                    container::background(t.extended_palette().background.base.color)
-                })
-                .into();
-            }
+            None => return nothing_waiting(),
         };
-        container(scrollable(container(content).padding(24).max_width(820)).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .style(|t: &Theme| container::background(t.extended_palette().background.base.color))
-            .into()
+        page(content, 820.0)
     }
 
     fn waiting_detail<'a>(&'a self, p: &'a PromptFile) -> Element<'a, Message> {
@@ -526,7 +620,12 @@ impl App {
             fields(p),
             rule::horizontal(1),
             choices,
-            text(if self.keys {
+            text(if self.keys && self.queue.is_reviewing() {
+                format!(
+                    "Keys 1-{} answer · Esc goes back · {copy} copies selected text",
+                    req.choices().len()
+                )
+            } else if self.keys {
                 format!(
                     "Keys 1-{} answer · ↑ ↓ move between prompts · {copy} copies selected text",
                     req.choices().len()
@@ -573,6 +672,7 @@ impl App {
         let label = match &p.prompt.request {
             Request::Command { .. } => "COMMAND",
             Request::Path { .. } => "PATH",
+            Request::Tool { .. } => "INPUT",
         };
         column![
             field_label(label),
@@ -609,6 +709,7 @@ fn body_text(p: &PromptFile) -> String {
             Some(c) => format!("{path}\n\n{c}"),
             None => path.clone(),
         },
+        Request::Tool { detail, .. } => detail.clone(),
     }
 }
 
@@ -622,6 +723,7 @@ fn header<'a>(p: &'a PromptFile, badge: Element<'a, Message>) -> Element<'a, Mes
             PathOperation::Read => ("Allow reading this path?", "Read access".into()),
             PathOperation::Write => ("Allow writing this path?", "Write access".into()),
         },
+        Request::Tool { tool, .. } => ("Allow this tool call?", format!("Claude Code: {tool}")),
     };
     row![
         column![
@@ -643,6 +745,9 @@ fn fields(p: &PromptFile) -> Element<'_, Message> {
     if let Some(t) = &p.prompt.tmux {
         col = col.push(field("tmux", t.clone()));
     }
+    if let Some(s) = &p.prompt.session {
+        col = col.push(field("Session", s.clone()));
+    }
     col.push(field("Arrived", ago(p.arrived_ms))).into()
 }
 
@@ -655,7 +760,7 @@ fn field(label: &str, value: String) -> Element<'_, Message> {
     .into()
 }
 
-fn field_label(label: &str) -> Element<'_, Message> {
+fn field_label<'a>(label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(label)
         .size(11)
         .font(BOLD)
@@ -664,25 +769,90 @@ fn field_label(label: &str) -> Element<'_, Message> {
 }
 
 /// A list heading with a count.
-fn section(label: &str, n: usize) -> Element<'_, Message> {
-    row![
-        field_label(label),
-        space::horizontal(),
-        container(text(n.to_string()).size(11).font(BOLD))
-            .padding([1, 8])
-            .style(|t: &Theme| {
-                let pair = t.extended_palette().background.strong;
-                container::Style {
-                    background: Some(pair.color.into()),
-                    text_color: Some(pair.text),
-                    border: Border::default().rounded(10),
-                    ..container::Style::default()
-                }
-            }),
-    ]
-    .align_y(Center)
-    .padding([6, 8])
+fn section<'a>(label: impl text::IntoFragment<'a>, n: usize) -> Element<'a, Message> {
+    row![field_label(label), space::horizontal(), count(n)]
+        .align_y(Center)
+        .padding([6, 8])
+        .into()
+}
+
+fn count<'a>(n: usize) -> Element<'a, Message> {
+    container(text(n.to_string()).size(11).font(BOLD))
+        .padding([1, 8])
+        .style(|t: &Theme| {
+            let pair = t.extended_palette().background.strong;
+            container::Style {
+                background: Some(pair.color.into()),
+                text_color: Some(pair.text),
+                border: Border::default().rounded(10),
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
+fn tab_button<'a>(
+    label: String,
+    waiting: usize,
+    selected: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let mut r = row![text(label).size(13)].spacing(6).align_y(Center);
+    if waiting > 0 {
+        r = r.push(count(waiting));
+    }
+    button(r)
+        .padding([5, 12])
+        .style(move |t, s| item_style(t, s, selected))
+        .on_press(on_press)
+        .into()
+}
+
+/// The page around a detail or a list: scrolls, centred up to `max_width`.
+fn page<'a>(content: impl Into<Element<'a, Message>>, max_width: f32) -> Element<'a, Message> {
+    container(scrollable(container(content).padding(24).max_width(max_width)).height(Fill))
+        .width(Fill)
+        .height(Fill)
+        .style(|t: &Theme| container::background(t.extended_palette().background.base.color))
+        .into()
+}
+
+fn nothing_waiting<'a>() -> Element<'a, Message> {
+    container(
+        column![
+            text("No prompts waiting").size(20).font(BOLD),
+            text("New prompts show up here, and the window comes to the front.")
+                .size(13)
+                .style(text::secondary),
+        ]
+        .spacing(6)
+        .align_x(Center),
+    )
+    .center(Fill)
+    .style(|t: &Theme| container::background(t.extended_palette().background.base.color))
     .into()
+}
+
+/// One prompt in the all-sessions view. Not a button, so its `mouse_area` sees double-clicks.
+fn entry(title: String, sub: Element<'_, Message>, selected: bool) -> Element<'_, Message> {
+    let title = text(title)
+        .size(13)
+        .font(Font::MONOSPACE)
+        .wrapping(Wrapping::None);
+    container(column![title, sub].spacing(3))
+        .clip(true)
+        .padding([8, 10])
+        .width(Fill)
+        .style(move |t: &Theme| {
+            let b = item_style(t, button::Status::Active, selected);
+            container::Style {
+                background: b.background,
+                text_color: Some(b.text_color),
+                border: b.border,
+                ..container::Style::default()
+            }
+        })
+        .into()
 }
 
 fn empty_note(s: &str) -> Element<'_, Message> {
@@ -857,6 +1027,10 @@ fn summary(p: &PromptFile) -> String {
             PathOperation::Read => format!("read {path}"),
             PathOperation::Write => format!("write {path}"),
         },
+        Request::Tool { tool, detail, .. } => {
+            let flat: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{tool}: {}", flat.chars().take(160).collect::<String>())
+        }
     }
 }
 
