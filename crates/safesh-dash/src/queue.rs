@@ -136,6 +136,22 @@ impl Queue {
         self.sync(now);
     }
 
+    /// Closes an idle session tab and drops its history. Does nothing while prompts still wait in
+    /// that session; if a new prompt arrives for it later, the tab comes back.
+    pub fn close_tab(&mut self, key: &str, now: Instant) {
+        if self.items.iter().any(|p| session_key(p) == key) {
+            return;
+        }
+        self.sessions.retain(|s| s != key);
+        self.history.retain(|d| session_key(&d.file) != key);
+        if self.tab.as_deref() == Some(key) {
+            self.tab = None;
+            self.picked = None;
+            self.reviewing = None;
+        }
+        self.sync(now);
+    }
+
     /// Waiting prompt ids of the all-sessions view, grouped by session as it lists them.
     #[must_use]
     pub fn grouped(&self) -> Vec<&str> {
@@ -630,5 +646,49 @@ mod tests {
         q.set(vec![in_session("c", 3, "s3")], t);
         assert_eq!(q.tab.as_deref(), Some("s3"));
         assert_eq!(open_id(&q), Some("c"));
+    }
+
+    #[test]
+    fn closing_an_idle_session_tab_drops_its_history_and_returns_if_active() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(vec![in_session("a", 1, "s1"), in_session("b", 2, "s2")], t);
+        // Active tab with waiting prompt can't be closed.
+        q.close_tab("s1", t);
+        assert_eq!(q.tabs().len(), 2);
+
+        // Answer s1 so it becomes idle (history only), while viewing s1.
+        q.set_tab(Some("s1".into()), t);
+        q.answered(Choice::Once, t);
+        // answered() followed to s2 because s2 still has a waiting prompt.
+        assert_eq!(q.tab.as_deref(), Some("s2"));
+        // Switch back to idle s1, then close it.
+        q.set_tab(Some("s1".into()), t);
+        q.close_tab("s1", t);
+        assert_eq!(q.tab, None);
+        assert_eq!(
+            q.tabs().iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+            ["s2"]
+        );
+        assert!(q.history.is_empty());
+
+        // Closing an idle non-active tab keeps the active tab intact.
+        q.set_tab(Some("s2".into()), t);
+        q.answered(Choice::Once, t);
+        q.set(vec![in_session("c", 3, "s3")], t);
+        q.set_tab(Some("s3".into()), t);
+        q.close_tab("s2", t);
+        assert_eq!(q.tab.as_deref(), Some("s3"));
+        assert_eq!(
+            q.tabs().iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+            ["s3"]
+        );
+
+        // A new prompt for a previously closed session brings its tab back.
+        q.set(vec![in_session("c", 3, "s3"), in_session("d", 4, "s1")], t);
+        assert_eq!(
+            q.tabs().iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+            ["s3", "s1"]
+        );
     }
 }

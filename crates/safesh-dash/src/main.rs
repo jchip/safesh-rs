@@ -8,6 +8,8 @@
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
 //! can't answer.
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod queue;
 #[cfg_attr(
     not(unix),
@@ -26,7 +28,8 @@ use iced::widget::{
     text_editor as editor,
 };
 use iced::{
-    Border, Center, Color, Element, Fill, Font, Size, Subscription, Task, Theme, font, time, window,
+    Border, Center, Color, Element, Fill, Font, Padding, Size, Subscription, Task, Theme, font,
+    time, window,
 };
 use safesh_approval::dash::{self, PromptFile};
 use safesh_approval::{Choice, Request};
@@ -39,6 +42,8 @@ use queue::{Done, Outcome, Queue, Shown, session_key};
 const POLL: Duration = Duration::from_millis(200);
 const CHIME_EVERY: Duration = Duration::from_secs(5);
 const CHIME_FOR: Duration = Duration::from_secs(30);
+/// How long the floating toast stays on screen after a new prompt arrives.
+const TOAST_FOR: Duration = Duration::from_secs(6);
 /// The list's share of the window width at start. Drag the divider to change it.
 const LIST_RATIO: f32 = 0.34;
 /// Under this many seconds left, the expiry badge turns to the warning colour.
@@ -86,23 +91,39 @@ fn main() -> iced::Result {
     .run()
 }
 
-/// Sets the Dock icon. A bare binary has no app bundle, so macOS would show its generic icon.
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "setApplicationIconImage has no safe binding")]
-fn dock_icon() {
-    use objc2::{AllocAnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+fn platform_init() {
+    #[cfg(target_os = "macos")]
+    macos::init();
+}
 
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let data = NSData::with_bytes(include_bytes!("../assets/icon.png"));
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return;
-    };
-    // SAFETY: on the main thread, with a valid image.
-    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+fn platform_set_waiting(count: usize) {
+    #[cfg(target_os = "macos")]
+    macos::set_waiting(count);
+    #[cfg(not(target_os = "macos"))]
+    let _ = count;
+}
+
+fn platform_show_toast(title: &str, body: &str, sub: &str) {
+    #[cfg(target_os = "macos")]
+    macos::show_toast(title, body, sub);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (title, body, sub);
+}
+
+fn platform_hide_toast() {
+    #[cfg(target_os = "macos")]
+    macos::hide_toast();
+}
+
+fn platform_take_activated() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::take_activated()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 fn already_running(host: &HostEnv) -> ! {
@@ -188,6 +209,10 @@ struct App {
     queue: Queue,
     window: Option<window::Id>,
     chime: Option<Chime>,
+    /// In-window highlight banner text for an unacknowledged arrival.
+    alert: Option<String>,
+    /// Auto-hide deadline for the floating toast.
+    toast_until: Option<Instant>,
     error: Option<String>,
     /// Whether answer keys work: the user clicked in the window since it last lost focus.
     keys: bool,
@@ -214,6 +239,8 @@ enum Message {
     PickDone(u64),
     /// Shows one session's tab, or the all-sessions view with `None`.
     Tab(Option<String>),
+    CloseTab(String),
+    DismissAlert,
     Review(String),
     Back,
     Answer(Choice),
@@ -237,6 +264,8 @@ impl App {
             queue: Queue::new(Instant::now()),
             window: None,
             chime: None,
+            alert: None,
+            toast_until: None,
             error: None,
             keys: false,
             panes,
@@ -273,17 +302,29 @@ impl App {
         task
     }
 
+    fn acknowledge(&mut self) {
+        self.chime = None;
+        self.alert = None;
+        if self.toast_until.take().is_some() {
+            platform_hide_toast();
+        }
+    }
+
     fn handle(&mut self, message: Message) -> Task<Message> {
         let now = Instant::now();
         match message {
             Message::Window(id) => {
                 self.window = id;
                 // After winit has made the app object: it panics if one exists before it.
-                #[cfg(target_os = "macos")]
-                dock_icon();
+                platform_init();
+                platform_set_waiting(self.queue.items.len());
             }
-            Message::Clicked => self.keys = true,
+            Message::Clicked => {
+                self.keys = true;
+                self.acknowledge();
+            }
             Message::Unfocused => self.keys = false,
+            Message::DismissAlert => self.acknowledge(),
             Message::Sock(sock::Event::Arrived(a)) => {
                 self.sock.retain(|s| s.file.prompt.id != a.file.prompt.id);
                 self.sock.push(a);
@@ -295,37 +336,44 @@ impl App {
             }
             Message::Resized(e) => self.panes.resize(e.split, e.ratio),
             Message::Body(action) => {
-                self.chime = None;
+                self.acknowledge();
                 if !action.is_edit() {
                     self.body.perform(action);
                 }
             }
             Message::Tick => return self.tick(now),
             Message::Pick(id) => {
-                self.chime = None;
+                self.acknowledge();
                 self.queue.pick(&id, now);
             }
             Message::PickDone(key) => {
-                self.chime = None;
+                self.acknowledge();
                 self.queue.pick_done(key, now);
             }
             Message::Tab(tab) => {
-                self.chime = None;
+                self.acknowledge();
                 self.queue.set_tab(tab, now);
             }
+            Message::CloseTab(key) => {
+                self.acknowledge();
+                self.queue.close_tab(&key, now);
+            }
             Message::Review(id) => {
-                self.chime = None;
+                self.acknowledge();
                 self.queue.review(&id, now);
             }
-            Message::Back => self.queue.back(now),
+            Message::Back => {
+                self.acknowledge();
+                self.queue.back(now);
+            }
             Message::Answer(choice) => {
-                self.chime = None;
+                self.acknowledge();
                 self.answer(choice, now);
             }
             Message::Key(keyboard::Event::KeyPressed {
                 key, repeat: false, ..
             }) => {
-                self.chime = None;
+                self.acknowledge();
                 match key.as_ref() {
                     Key::Named(Named::ArrowUp) => self.queue.step(-1, now),
                     Key::Named(Named::ArrowDown) => self.queue.step(1, now),
@@ -369,17 +417,53 @@ impl App {
         let mut items = dash::list_prompts(&self.state_dir);
         items.extend(self.sock.iter().map(|s| s.file.clone()));
         items.sort_by(|a, b| (a.arrived_ms, &a.prompt.id).cmp(&(b.arrived_ms, &b.prompt.id)));
+        let newest = items
+            .iter()
+            .rev()
+            .find(|p| !self.queue.items.iter().any(|old| old.prompt.id == p.prompt.id))
+            .cloned();
         let arrived = self.queue.set(items, now);
+        platform_set_waiting(self.queue.items.len());
+        if platform_take_activated() {
+            self.acknowledge();
+        }
         let mut task = Task::none();
         if arrived {
             self.chime = Some(Chime {
                 next: now,
                 until: now + CHIME_FOR,
             });
+            let detail = newest
+                .as_ref()
+                .map_or_else(|| "New approval prompt waiting".into(), summary);
+            let sub = newest.as_ref().map_or_else(
+                || "Click to open".into(),
+                |p| format!("{} · Click to open", place(p)),
+            );
+            let toast_title = match self.queue.items.len() {
+                0 | 1 => "Safesh Approval Needed".into(),
+                n => format!("Safesh · {n} waiting"),
+            };
+            self.alert = Some(detail.clone());
+            platform_show_toast(&toast_title, &detail, &sub);
+            self.toast_until = Some(now + TOAST_FOR);
             self.queue.rearm(now);
             if let Some(id) = self.window {
-                task = Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+                task = Task::batch([
+                    window::request_user_attention(id, Some(window::UserAttention::Informational)),
+                    window::minimize(id, false),
+                    window::gain_focus(id),
+                ]);
             }
+        }
+        if self.queue.items.is_empty() {
+            self.alert = None;
+            if self.toast_until.take().is_some() {
+                platform_hide_toast();
+            }
+        } else if self.toast_until.is_some_and(|until| now >= until) {
+            self.toast_until = None;
+            platform_hide_toast();
         }
         if let Some(c) = &mut self.chime {
             if self.queue.items.is_empty() || now >= c.until {
@@ -416,6 +500,7 @@ impl App {
         if sent {
             self.error = None;
             self.queue.answered(choice, now);
+            platform_set_waiting(self.queue.items.len());
         } else {
             self.error = Some("Could not send the answer.".into());
         }
@@ -443,10 +528,34 @@ impl App {
         } else {
             self.overview()
         };
-        column![self.tab_bar(), rule::horizontal(1), body].into()
+        let mut root = column![self.tab_bar(), rule::horizontal(1), body];
+        if let Some(detail) = &self.alert {
+            root = root.push(rule::horizontal(1)).push(alert_banner(
+                detail,
+                self.queue.items.len(),
+            ));
+        }
+        let highlighted = self.alert.is_some();
+        container(root)
+            .width(Fill)
+            .height(Fill)
+            .style(move |t: &Theme| container::Style {
+                border: Border {
+                    color: if highlighted {
+                        t.extended_palette().warning.base.color
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 3.0,
+                    radius: 0.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
     }
 
     /// "All sessions", then one tab per session, each with its count of waiting prompts.
+    /// Idle session tabs (0 waiting) show a close button.
     fn tab_bar(&self) -> Element<'_, Message> {
         let all = tab_button(
             "All sessions".into(),
@@ -456,14 +565,26 @@ impl App {
         );
         let tabs = self.queue.tabs().into_iter().map(|t| {
             let selected = self.queue.tab.as_deref() == Some(t.key.as_str());
-            tab_button(t.label, t.waiting, selected, Message::Tab(Some(t.key)))
+            if t.waiting == 0 {
+                closeable_tab(t.label, selected, t.key)
+            } else {
+                tab_button(t.label, t.waiting, selected, Message::Tab(Some(t.key)))
+            }
         });
         let bar = row![all].extend(tabs).spacing(4).padding([6, 10]);
+        let highlighted = self.alert.is_some();
         container(scrollable(bar).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(4).scroller_width(4),
         )))
         .width(Fill)
-        .style(|t: &Theme| container::background(t.extended_palette().background.weakest.color))
+        .style(move |t: &Theme| {
+            let p = t.extended_palette();
+            container::background(if highlighted {
+                p.warning.weak.color
+            } else {
+                p.background.weakest.color
+            })
+        })
         .into()
     }
 
@@ -806,6 +927,128 @@ fn tab_button<'a>(
         .style(move |t, s| item_style(t, s, selected))
         .on_press(on_press)
         .into()
+}
+
+/// An idle session tab: clicking the label opens it, and `×` closes it and clears its history.
+fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, Message> {
+    let open = button(text(label).size(13))
+        .padding(Padding {
+            top: 5.0,
+            right: 4.0,
+            bottom: 5.0,
+            left: 12.0,
+        })
+        .style(|t: &Theme, status| {
+            let p = t.extended_palette();
+            let background = matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then_some(p.background.weak.color.into());
+            button::Style {
+                background,
+                text_color: p.background.base.text,
+                border: Border::default().rounded(5),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::Tab(Some(key.clone())));
+    let close = button(text("×").size(13).font(BOLD))
+        .padding([3, 7])
+        .style(|t: &Theme, status| {
+            let p = t.extended_palette();
+            let (background, text_color) = match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    (Some(p.danger.weak.color.into()), p.danger.weak.text)
+                }
+                button::Status::Active | button::Status::Disabled => {
+                    (None, p.secondary.base.color)
+                }
+            };
+            button::Style {
+                background,
+                text_color,
+                border: Border::default().rounded(4),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::CloseTab(key));
+    container(row![open, close].spacing(2).align_y(Center))
+        .padding(Padding {
+            top: 0.0,
+            right: 4.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .style(move |t: &Theme| {
+            let p = t.extended_palette();
+            container::Style {
+                background: selected.then_some(p.background.strong.color.into()),
+                border: Border {
+                    color: if selected {
+                        p.primary.base.color
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
+/// Bottom-of-window visual alert strip shown when a new prompt arrives until the user interacts.
+fn alert_banner(detail: &str, waiting: usize) -> Element<'_, Message> {
+    let heading = if waiting > 1 {
+        format!("New prompt waiting ({waiting} total)")
+    } else {
+        "New prompt waiting".into()
+    };
+    let dismiss = button(text("Dismiss").size(12).font(BOLD))
+        .padding([3, 10])
+        .style(|t: &Theme, status| {
+            let pair = t.extended_palette().warning.weak;
+            let background = matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Color::from_rgba(0.0, 0.0, 0.0, 0.15).into());
+            button::Style {
+                background,
+                text_color: pair.text,
+                border: Border {
+                    color: pair.text,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::DismissAlert);
+    container(
+        row![
+            text(heading).size(13).font(BOLD),
+            text("·").size(13),
+            container(
+                text(detail)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .wrapping(Wrapping::None),
+            )
+            .clip(true)
+            .width(Fill),
+            dismiss,
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .width(Fill)
+    .padding([8, 14])
+    .style(|t: &Theme| {
+        let pair = t.extended_palette().warning.weak;
+        container::Style {
+            background: Some(pair.color.into()),
+            text_color: Some(pair.text),
+            ..container::Style::default()
+        }
+    })
+    .into()
 }
 
 /// The page around a detail or a list: scrolls, centred up to `max_width`.

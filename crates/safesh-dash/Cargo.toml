@@ -9,8 +9,8 @@ license.workspace = true
 name = "safesh-dash"
 path = "src/main.rs"
 
-# The workspace lints, except unsafe code is denied, not forbidden: macOS has no safe call
-# that sets the Dock icon, so `dock_icon` allows it for that one call.
+# The workspace lints, except unsafe code is denied, not forbidden: macOS AppKit calls
+# in `macos.rs` need a few focused allows where objc2 has no safe binding.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -29,5 +29,46 @@ tokio = { workspace = true, features = ["net", "io-util", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSDockTile",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSLayoutConstraint",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTextField",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "CALayer",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
