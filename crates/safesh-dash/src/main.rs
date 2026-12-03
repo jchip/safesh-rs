@@ -84,7 +84,7 @@ fn main() -> iced::Result {
     .subscription(App::subscription)
     .default_font(UI)
     .window(window::Settings {
-        size: Size::new(920.0, 580.0),
+        size: Size::new(1240.0, 780.0),
         min_size: Some(Size::new(600.0, 380.0)),
         ..window::Settings::default()
     })
