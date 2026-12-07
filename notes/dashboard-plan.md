@@ -2,6 +2,10 @@
 
 Status: built, 2026-11-29. macOS first. Steps 1-4 done. Claude prompts and session tabs added 2026-12-02.
 
+Since 2026-12-07 a prompt shows on every available channel at once, not on the dash first.
+The terminal twin `safesh-tui` uses this protocol in `<state>/approvals-tui/`.
+See `approval-fanout-plan.md`.
+
 ## Goal
 
 `safesh-dash` is a desktop app that acts as an approval channel. It queues every pending

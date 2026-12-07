@@ -1,9 +1,14 @@
-//! `safesh hook claude` on a `PermissionRequest`: sends Claude's own permission prompt to the
-//! `safesh-dash` app. Claude shows its terminal prompt at the same time, and the first answer
-//! wins. When the terminal answers first, Claude kills the hook and the app drops the prompt.
-//! With no app or no answer the hook prints nothing, so the terminal prompt is left.
+//! `safesh hook claude` on a `PermissionRequest`: sends Claude's own permission prompt to every
+//! available approval channel. Claude shows its terminal prompt at the same time, and the first
+//! answer wins. When the terminal answers first, Claude kills the hook, and the hook takes the
+//! prompt off the channels before it exits. With no answer the hook prints nothing, so the
+//! terminal prompt is left.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+use safesh_policy::config::ApprovalConfig;
+use safesh_policy::policy::load_session_config;
 
 use serde_json::{Value, json};
 
@@ -30,8 +35,25 @@ pub fn run(stdin: &str, budget: Duration) -> u8 {
     let host = safesh_policy::host::HostEnv::from_process();
     let env = approval::Env::from_process(&host.state_dir);
     prompt.tmux = approval::tmux_location(&env);
-    trace::step("waiting for the user via the dashboard");
-    let choice = approval::ask_dash(&env, &prompt, Instant::now() + budget);
+    let cwd = Path::new(&prompt.cwd);
+    let cfg = load_session_config(cwd, prompt.session.as_deref(), &host)
+        .ok()
+        .and_then(|l| l.config.approval);
+    let cfg = ApprovalConfig::resolved(cfg.as_ref());
+    let timing = approval::Timing {
+        show: cfg.timeout.min(budget),
+        give_up_at: Instant::now() + budget,
+    };
+    let signals = approval::SignalStop::install();
+    let choice = approval::ask_user(
+        &cfg.channels,
+        &env,
+        &prompt,
+        timing,
+        &cfg.sound,
+        signals.flag(),
+    );
+    drop(signals);
     trace::event("permission.answer", json!({ "choice": choice }));
     if let Some(out) = output(choice, root.get("permission_suggestions")) {
         print!("{out}");
@@ -80,7 +102,7 @@ fn output(choice: Option<Choice>, suggestions: Option<&Value>) -> Option<String>
     let decision = match choice? {
         Choice::Deny => json!({
             "behavior": "deny",
-            "message": "The user denied this in safesh-dash.",
+            "message": "The user denied this in a safesh approval prompt.",
         }),
         Choice::Session => {
             let mut rules = suggestions

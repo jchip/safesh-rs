@@ -89,6 +89,9 @@ enum Cmd {
         state_dir: PathBuf,
         #[arg(long)]
         deadline_ms: u64,
+        /// The asking process. The picker exits when it is gone.
+        #[arg(long)]
+        parent_pid: Option<u32>,
     },
     /// Show one approval prompt and print the choice. For tests.
     #[command(hide = true)]
@@ -237,7 +240,8 @@ fn main() -> ExitCode {
             id,
             state_dir,
             deadline_ms,
-        } => approval::ui::run(&id, &state_dir, deadline_ms),
+            parent_pid,
+        } => approval::ui::run(&id, &state_dir, deadline_ms, parent_pid),
         Cmd::ApproveAsk {
             id,
             commands,

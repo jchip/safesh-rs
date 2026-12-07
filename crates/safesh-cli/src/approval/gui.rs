@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::{Channel, Choice, Env, Prompt, body_lines, choice_from_label, numbered_labels, proc};
@@ -38,17 +39,25 @@ impl Channel for Gui {
             && (env.find_bin("zenity").is_some() || env.find_bin("kdialog").is_some())
     }
 
-    fn ask(&self, env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+    fn ask(
+        &self,
+        env: &Env,
+        prompt: &Prompt,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<Choice> {
         if env.windows {
             let ps = env.find_bin("powershell.exe")?;
-            let out = proc::run(windows_cmd(&ps, env.win_root.as_deref()?, prompt), deadline)?;
+            let cmd = windows_cmd(&ps, env.win_root.as_deref()?, prompt);
+            let out = proc::run_cancel(cmd, deadline, cancel)?;
             return match out.trim() {
                 "false" => Some(Choice::Deny),
                 s => choice_from_label(&prompt.request, s),
             };
         }
         if env.macos {
-            let out = proc::run(osascript_cmd(&env.find_bin("osascript")?, prompt), deadline)?;
+            let cmd = osascript_cmd(&env.find_bin("osascript")?, prompt);
+            let out = proc::run_cancel(cmd, deadline, cancel)?;
             return match out.trim() {
                 "false" => Some(Choice::Deny),
                 s => choice_from_label(&prompt.request, s),
@@ -58,7 +67,7 @@ impl Channel for Gui {
             Some(z) => zenity_cmd(&z, prompt),
             None => kdialog_cmd(&env.find_bin("kdialog")?, prompt),
         };
-        let (status, out) = proc::run_status(cmd, deadline)?;
+        let (status, out) = proc::run_status(cmd, deadline, cancel)?;
         if status.success() {
             choice_from_label(&prompt.request, &out)
         } else if status.code() == Some(1) {
@@ -755,14 +764,24 @@ mod tests {
         for bin in ["zenity", "kdialog"] {
             let (e, _d) = env_with(false, &[("DISPLAY", ":0")], &[(bin, "#!/bin/sh\nexit 1\n")]);
             assert_eq!(
-                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                Gui.ask(
+                    &e,
+                    &p,
+                    Instant::now() + Duration::from_secs(2),
+                    &AtomicBool::new(false)
+                ),
                 Some(Choice::Deny),
                 "{bin} cancel"
             );
 
             let (e, _d) = env_with(false, &[("DISPLAY", ":0")], &[(bin, "#!/bin/sh\nexit 2\n")]);
             assert_eq!(
-                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                Gui.ask(
+                    &e,
+                    &p,
+                    Instant::now() + Duration::from_secs(2),
+                    &AtomicBool::new(false)
+                ),
                 None,
                 "{bin} error"
             );
@@ -773,7 +792,12 @@ mod tests {
                 &[(bin, "#!/bin/sh\necho '1. Allow once'\n")],
             );
             assert_eq!(
-                Gui.ask(&e, &p, Instant::now() + Duration::from_secs(2)),
+                Gui.ask(
+                    &e,
+                    &p,
+                    Instant::now() + Duration::from_secs(2),
+                    &AtomicBool::new(false)
+                ),
                 Some(Choice::Once),
                 "{bin} allow"
             );
@@ -784,7 +808,12 @@ mod tests {
                 &[(bin, "#!/bin/sh\nsleep 5\n")],
             );
             assert_eq!(
-                Gui.ask(&e, &p, Instant::now() + Duration::from_millis(80)),
+                Gui.ask(
+                    &e,
+                    &p,
+                    Instant::now() + Duration::from_millis(80),
+                    &AtomicBool::new(false)
+                ),
                 None,
                 "{bin} timeout"
             );

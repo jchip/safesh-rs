@@ -1,26 +1,31 @@
-//! The `safesh-dash` app: one window that queues every waiting prompt. It is non-modal, like
-//! TOA, so several hooks can wait on it at once. The app plays its own sound.
+//! The dashboard apps: `safesh-dash` (desktop) and `safesh-tui` (terminal). Each queues every
+//! waiting prompt in one view. They are non-modal, like TOA, so several hooks can wait on them
+//! at once. The desktop app plays its own sound.
 //!
 //! The prompt goes over the app's socket when the hook can connect, and through files when not.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use safesh_approval::dash;
+use safesh_approval::dash::{self, App};
 
 use super::{Channel, Choice, Env, Prompt};
 
 const POLL: Duration = Duration::from_millis(100);
 
-pub struct Dash;
+pub struct Dash(pub App);
 
 impl Channel for Dash {
     fn name(&self) -> &'static str {
-        "dashboard"
+        match self.0 {
+            App::Dash => "dashboard",
+            App::Tui => "tui",
+        }
     }
 
     fn available(&self, env: &Env) -> bool {
-        dash::app_running(&env.state_dir)
+        dash::app_running(&env.state_dir, self.0)
     }
 
     fn is_modal(&self) -> bool {
@@ -28,17 +33,23 @@ impl Channel for Dash {
     }
 
     fn chimes(&self) -> bool {
-        false
+        self.0 == App::Tui
     }
 
-    fn ask(&self, env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+    fn ask(
+        &self,
+        env: &Env,
+        prompt: &Prompt,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<Choice> {
         // Once the app has the prompt, no answer means no answer. Files are only for a prompt
         // that never reached it, so it doesn't show twice.
         #[cfg(unix)]
-        if let Some(conn) = socket::send(&env.state_dir, prompt, deadline) {
-            return socket::wait(&conn, deadline);
+        if let Some(conn) = socket::send(&env.state_dir, self.0, prompt, deadline) {
+            return socket::wait(&conn, deadline, cancel);
         }
-        ask_files(env, prompt, deadline)
+        ask_files(env, self.0, prompt, deadline, cancel)
     }
 }
 
@@ -52,15 +63,21 @@ mod socket {
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use safesh_approval::dash::{self, SockAnswer, SockRequest};
+    use safesh_approval::dash::{self, App, SockAnswer, SockRequest};
 
-    use super::{Choice, Prompt, deadline_ms};
+    use super::{Choice, POLL, Prompt, deadline_ms};
 
     /// Connects to the app and sends the prompt. `None` when the app didn't get it.
-    pub fn send(state_dir: &Path, prompt: &Prompt, deadline: Instant) -> Option<UnixStream> {
-        let mut conn = UnixStream::connect(dash::socket_path(state_dir)).ok()?;
+    pub fn send(
+        state_dir: &Path,
+        app: App,
+        prompt: &Prompt,
+        deadline: Instant,
+    ) -> Option<UnixStream> {
+        let mut conn = UnixStream::connect(dash::socket_path(state_dir, app)).ok()?;
         let req = SockRequest {
             prompt: prompt.clone(),
             deadline_ms: deadline_ms(deadline),
@@ -71,16 +88,17 @@ mod socket {
         Some(conn)
     }
 
-    /// The answer line, or `None` when the deadline passes or the app closes the connection.
-    pub fn wait(conn: &UnixStream, deadline: Instant) -> Option<Choice> {
+    /// The answer line, or `None` when the deadline passes, `cancel` is set, or the app closes
+    /// the connection. Dropping the connection then tells the app to drop the prompt.
+    pub fn wait(conn: &UnixStream, deadline: Instant, cancel: &AtomicBool) -> Option<Choice> {
         let mut reader = BufReader::new(conn);
         let mut line = String::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            conn.set_read_timeout(Some(left)).ok()?;
+            conn.set_read_timeout(Some(left.min(POLL))).ok()?;
             match reader.read_line(&mut line) {
                 Ok(0) => return None,
                 Ok(_) => {
@@ -88,29 +106,42 @@ mod socket {
                         .ok()
                         .map(|a| a.choice);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) => {}
                 Err(_) => return None,
             }
         }
     }
 }
 
-fn ask_files(env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+fn ask_files(
+    env: &Env,
+    app: App,
+    prompt: &Prompt,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<Choice> {
     let state = &env.state_dir;
-    let nonce = dash::write_prompt(state, prompt, deadline_ms(deadline))?;
-    // Stop early if the app quits, so a later channel can still ask. The last read
-    // catches an answer written just before the app quit.
-    let read = || dash::read_answer(state, &prompt.id, &nonce);
+    let nonce = dash::write_prompt(state, app, prompt, deadline_ms(deadline))?;
+    // Stop early if the app quits. The last read catches an answer written just before the
+    // app quit.
+    let read = || dash::read_answer(state, app, &prompt.id, &nonce);
     let answer = loop {
         if let Some(a) = read() {
             break Some(a);
         }
-        if Instant::now() >= deadline || !dash::app_running(state) {
+        if cancel.load(Ordering::Relaxed) {
+            break None;
+        }
+        if Instant::now() >= deadline || !dash::app_running(state, app) {
             break read();
         }
         sleep(POLL);
     };
-    dash::clear(state, &prompt.id);
+    dash::clear(state, app, &prompt.id);
     answer
 }
 
@@ -118,6 +149,8 @@ fn ask_files(env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
 mod tests {
     use super::*;
     use crate::approval::Request;
+
+    const D: Dash = Dash(App::Dash);
 
     fn setup() -> (tempfile::TempDir, Env, Prompt) {
         let t = tempfile::tempdir().unwrap();
@@ -141,40 +174,51 @@ mod tests {
     #[test]
     fn answer_from_the_app_is_returned() {
         let (_t, env, prompt) = setup();
-        assert!(!Dash.available(&env));
-        let lock = dash::lock_app(&env.state_dir).unwrap();
-        assert!(Dash.available(&env));
+        assert!(!D.available(&env));
+        let lock = dash::lock_app(&env.state_dir, App::Dash).unwrap();
+        assert!(D.available(&env));
         let state = env.state_dir.clone();
         let app = std::thread::spawn(move || {
             let _lock = lock;
             loop {
-                if let Some(p) = dash::list_prompts(&state).pop() {
-                    dash::write_answer(&state, &p.prompt.id, &p.nonce, Choice::Session).unwrap();
+                if let Some(p) = dash::list_prompts(&state, App::Dash).pop() {
+                    dash::write_answer(&state, App::Dash, &p.prompt.id, &p.nonce, Choice::Session)
+                        .unwrap();
                     return;
                 }
                 sleep(Duration::from_millis(10));
             }
         });
-        let got = Dash.ask(&env, &prompt, Instant::now() + Duration::from_secs(10));
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
         app.join().unwrap();
         assert_eq!(got, Some(Choice::Session));
-        assert!(dash::list_prompts(&env.state_dir).is_empty());
+        assert!(dash::list_prompts(&env.state_dir, App::Dash).is_empty());
     }
 
     #[test]
     fn app_quitting_ends_the_wait() {
         let (_t, env, prompt) = setup();
-        let lock = dash::lock_app(&env.state_dir).unwrap();
+        let lock = dash::lock_app(&env.state_dir, App::Dash).unwrap();
         let quit = std::thread::spawn(move || {
             sleep(Duration::from_millis(300));
             drop(lock);
         });
         let start = Instant::now();
-        let got = Dash.ask(&env, &prompt, Instant::now() + Duration::from_secs(10));
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
         quit.join().unwrap();
         assert_eq!(got, None);
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(dash::list_prompts(&env.state_dir).is_empty());
+        assert!(dash::list_prompts(&env.state_dir, App::Dash).is_empty());
     }
 
     /// A fake app on the socket. `reply` gets the request and returns the answer line to send,
@@ -185,9 +229,10 @@ mod tests {
         reply: impl FnOnce(dash::SockRequest) -> Option<String> + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
         use std::io::{BufRead, BufReader, Write};
-        let lock = dash::lock_app(&env.state_dir).unwrap();
+        let lock = dash::lock_app(&env.state_dir, App::Dash).unwrap();
         let listener =
-            std::os::unix::net::UnixListener::bind(dash::socket_path(&env.state_dir)).unwrap();
+            std::os::unix::net::UnixListener::bind(dash::socket_path(&env.state_dir, App::Dash))
+                .unwrap();
         std::thread::spawn(move || {
             let _lock = lock;
             let (mut conn, _) = listener.accept().unwrap();
@@ -201,7 +246,7 @@ mod tests {
 
     #[cfg(unix)]
     fn no_prompt_files(env: &Env) -> bool {
-        std::fs::read_dir(dash::dir(&env.state_dir))
+        std::fs::read_dir(dash::dir(&env.state_dir, App::Dash))
             .unwrap()
             .all(|e| {
                 !e.unwrap()
@@ -220,7 +265,12 @@ mod tests {
             assert!(req.deadline_ms > dash::now_ms());
             Some("{\"choice\":\"project\"}\n".into())
         });
-        let got = Dash.ask(&env, &prompt, Instant::now() + Duration::from_secs(10));
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
         app.join().unwrap();
         assert_eq!(got, Some(Choice::Project));
         assert!(no_prompt_files(&env));
@@ -232,10 +282,78 @@ mod tests {
         let (_t, env, prompt) = setup();
         let app = socket_app(&env, |_| None);
         let start = Instant::now();
-        let got = Dash.ask(&env, &prompt, Instant::now() + Duration::from_secs(10));
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
         app.join().unwrap();
         assert_eq!(got, None);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(no_prompt_files(&env));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_ends_the_socket_wait_and_hangs_up() {
+        use std::io::{BufRead, BufReader, Read};
+        let (_t, env, prompt) = setup();
+        let lock = dash::lock_app(&env.state_dir, App::Dash).unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(dash::socket_path(&env.state_dir, App::Dash))
+                .unwrap();
+        // The app keeps the prompt until the hook hangs up, and reports that it saw it.
+        let app = std::thread::spawn(move || {
+            let _lock = lock;
+            let (conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            rest.is_empty()
+        });
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c = std::sync::Arc::clone(&cancel);
+        let stop = std::thread::spawn(move || {
+            sleep(Duration::from_millis(200));
+            c.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        );
+        stop.join().unwrap();
+        assert_eq!(got, None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(app.join().unwrap(), "the app saw the hang-up");
+    }
+
+    #[test]
+    fn cancel_ends_the_file_wait_and_clears_the_prompt() {
+        let (_t, env, prompt) = setup();
+        let _lock = dash::lock_app(&env.state_dir, App::Dash).unwrap();
+        let got = D.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(true),
+        );
+        assert_eq!(got, None);
+        assert!(dash::list_prompts(&env.state_dir, App::Dash).is_empty());
+    }
+
+    #[test]
+    fn each_app_is_its_own_channel() {
+        let (_t, env, _prompt) = setup();
+        let _lock = dash::lock_app(&env.state_dir, App::Tui).unwrap();
+        assert!(Dash(App::Tui).available(&env));
+        assert!(!D.available(&env));
+        assert_eq!(Dash(App::Tui).name(), "tui");
+        assert!(Dash(App::Tui).chimes() && !D.chimes());
     }
 }

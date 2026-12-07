@@ -6,6 +6,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use safesh_policy::host::{host_var, host_var_str};
@@ -874,56 +876,79 @@ impl Channel for ToaChannel {
         false
     }
 
-    fn ask(&self, env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
-        let disco = discover_toa(Some(env))?;
-        let timeout_secs = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .div_ceil(1000)
-            .try_into()
-            .unwrap_or(u64::MAX)
-            .max(1);
-
-        match &prompt.request {
-            Request::Command { commands, command } => {
-                let req = CommandApprovalRequest {
-                    id: prompt.id.clone(),
-                    cli: None,
-                    session_id: None,
-                    cwd: prompt.cwd.clone(),
-                    command: command
-                        .clone()
-                        .filter(|c| !c.trim().is_empty())
-                        .unwrap_or_else(|| commands.join(" && ")),
-                    reason: None,
-                    rule_name: None,
-                    timeout_secs,
-                };
-                let outcome = send_command_request(&disco, &req)?;
-                Some(outcome.into())
+    /// The HTTP call can't be interrupted, so it runs on its own thread. On cancel this stops
+    /// waiting and leaves that thread to end at the deadline.
+    fn ask(
+        &self,
+        env: &Env,
+        prompt: &Prompt,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<Choice> {
+        let (tx, rx) = mpsc::channel();
+        let (env, prompt) = (env.clone(), prompt.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ask_blocking(&env, &prompt, deadline));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(choice) => return choice,
+                Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return None,
             }
-            Request::Path { path, op, command } => {
-                let access = match op {
-                    PathOperation::Read => "read",
-                    PathOperation::Write => "write",
-                };
-                let req = PathApprovalRequest {
-                    id: prompt.id.clone(),
-                    cli: None,
-                    session_id: None,
-                    cwd: prompt.cwd.clone(),
-                    target_path: path.clone(),
-                    access_needed: access.to_string(),
-                    reason: command.clone(),
-                    rule_name: None,
-                    timeout_secs,
-                };
-                let outcome = send_path_request(&disco, &req)?;
-                Some(outcome.into_choice(*op))
-            }
-            // Only the dashboard shows Claude's own tool prompts.
-            Request::Tool { .. } => None,
         }
+    }
+}
+
+fn ask_blocking(env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+    let disco = discover_toa(Some(env))?;
+    let timeout_secs = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .div_ceil(1000)
+        .try_into()
+        .unwrap_or(u64::MAX)
+        .max(1);
+
+    match &prompt.request {
+        Request::Command { commands, command } => {
+            let req = CommandApprovalRequest {
+                id: prompt.id.clone(),
+                cli: None,
+                session_id: None,
+                cwd: prompt.cwd.clone(),
+                command: command
+                    .clone()
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| commands.join(" && ")),
+                reason: None,
+                rule_name: None,
+                timeout_secs,
+            };
+            let outcome = send_command_request(&disco, &req)?;
+            Some(outcome.into())
+        }
+        Request::Path { path, op, command } => {
+            let access = match op {
+                PathOperation::Read => "read",
+                PathOperation::Write => "write",
+            };
+            let req = PathApprovalRequest {
+                id: prompt.id.clone(),
+                cli: None,
+                session_id: None,
+                cwd: prompt.cwd.clone(),
+                target_path: path.clone(),
+                access_needed: access.to_string(),
+                reason: command.clone(),
+                rule_name: None,
+                timeout_secs,
+            };
+            let outcome = send_path_request(&disco, &req)?;
+            Some(outcome.into_choice(*op))
+        }
+        // TOA has no form for Claude's own tool prompts.
+        Request::Tool { .. } => None,
     }
 }
 
@@ -1476,7 +1501,12 @@ mod tests {
             session: None,
         };
 
-        let choice = channel.ask(&env, &prompt, Instant::now() + Duration::from_secs(5));
+        let choice = channel.ask(
+            &env,
+            &prompt,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
         assert_eq!(choice, Some(Choice::Project));
     }
 
@@ -1555,7 +1585,12 @@ mod tests {
             session: None,
         };
         let choice = with_test_env(env.clone(), || {
-            channel.ask(&env, &prompt, Instant::now() + Duration::from_secs(5))
+            channel.ask(
+                &env,
+                &prompt,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
         });
         assert_eq!(choice, Some(Choice::Once));
     }
@@ -1608,6 +1643,7 @@ mod tests {
                 &env,
                 &path_prompt(PathOperation::Write),
                 Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
             );
             assert_eq!(choice, Some(Choice::Deny), "{body}");
         }
@@ -1645,6 +1681,7 @@ mod tests {
                 &env,
                 &path_prompt(op),
                 Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
             );
             assert_eq!(choice, Some(want), "{op:?} {body}");
         }
@@ -1655,6 +1692,7 @@ mod tests {
             &env,
             &path_prompt(PathOperation::Read),
             Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
         );
         assert_eq!(choice, Some(Choice::Deny));
     }
@@ -1667,6 +1705,7 @@ mod tests {
             &env,
             &path_prompt(PathOperation::Write),
             Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
         );
         let reqs = server.requests.lock().unwrap();
         let body = &reqs[0].1;
@@ -1748,6 +1787,7 @@ mod tests {
                 &env,
                 &path_prompt(PathOperation::Write),
                 Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
             );
             assert_ne!(choice, Some(Choice::Once), "{body}");
             assert_ne!(choice, Some(Choice::Project), "{body}");
@@ -1759,6 +1799,7 @@ mod tests {
             &env,
             &path_prompt(PathOperation::Write),
             Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
         );
         assert_eq!(choice, Some(Choice::Once));
     }

@@ -64,13 +64,13 @@ fn main() -> iced::Result {
     let host = HostEnv::from_process();
     if !std::env::args().any(|a| a == "--foreground") {
         // Checked here so the error shows in the shell. The detached copy takes the lock again.
-        if dash::lock_app(&host.state_dir).is_none() {
+        if dash::lock_app(&host.state_dir, dash::App::Dash).is_none() {
             already_running(&host);
         }
         detach();
     }
     // Held until `main` returns. Hooks see the app as running while it is held.
-    let Some(_lock) = dash::lock_app(&host.state_dir) else {
+    let Some(_lock) = dash::lock_app(&host.state_dir, dash::App::Dash) else {
         already_running(&host);
     };
     let state_dir = host.state_dir.clone();
@@ -129,7 +129,7 @@ fn platform_take_activated() -> bool {
 fn already_running(host: &HostEnv) -> ! {
     eprintln!(
         "safesh-dash: already running, or {} is not usable",
-        dash::dir(&host.state_dir).display()
+        dash::dir(&host.state_dir, dash::App::Dash).display()
     );
     std::process::exit(1);
 }
@@ -414,7 +414,7 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) -> Task<Message> {
-        let mut items = dash::list_prompts(&self.state_dir);
+        let mut items = dash::list_prompts(&self.state_dir, dash::App::Dash);
         items.extend(self.sock.iter().map(|s| s.file.clone()));
         items.sort_by(|a, b| (a.arrived_ms, &a.prompt.id).cmp(&(b.arrived_ms, &b.prompt.id)));
         let newest = items
@@ -495,7 +495,14 @@ impl App {
         {
             // Taken out either way: if its hook is gone, the next tick shows it expired.
             Some(i) => self.sock.remove(i).reply.send(choice),
-            None => dash::write_answer(&self.state_dir, &p.prompt.id, &p.nonce, choice).is_some(),
+            None => dash::write_answer(
+                &self.state_dir,
+                dash::App::Dash,
+                &p.prompt.id,
+                &p.nonce,
+                choice,
+            )
+            .is_some(),
         };
         if sent {
             self.error = None;

@@ -1,8 +1,8 @@
 //! `safesh approve-ui`: the picker shown inside the tmux popup.
 //!
 //! It reads the prompt file, lets the user pick a choice, and writes the answer file. At the
-//! deadline, on end of input, or on Ctrl-C, it exits without an answer, which the caller treats
-//! as no answer.
+//! deadline, on end of input, on Ctrl-C, or when the asking process is gone, it exits without an
+//! answer, which the caller treats as no answer.
 //!
 //! The cursor starts on a "Pick a selection" row, so a stray Enter typed into the agent pane
 //! does nothing. Arrows, j/k or a digit move the cursor, and only Enter picks.
@@ -17,7 +17,7 @@ use super::{Prompt, Request, body_lines, files, numbered_labels};
 pub const POPUP_WIDTH: usize = 90;
 const MAX_ROWS: usize = 40;
 
-pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
+pub fn run(id: &str, state_dir: &Path, deadline_ms: u64, parent_pid: Option<u32>) -> u8 {
     let Some(pf) = files::read_prompt(state_dir, id) else {
         eprintln!("safesh: no prompt {id}");
         return 1;
@@ -47,10 +47,13 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
     let mut bytes = TimedBytes {
         reader: stdin,
         deadline,
+        parent: parent_pid
+            .and_then(|p| i32::try_from(p).ok())
+            .and_then(rustix::process::Pid::from_raw),
     };
     #[cfg(not(unix))]
     let mut bytes = {
-        let _ = deadline;
+        let _ = (deadline, parent_pid);
         stdin.bytes().map_while(Result::ok)
     };
     while let Some(k) = next_key(&mut bytes) {
@@ -67,25 +70,42 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64) -> u8 {
     0
 }
 
+/// How often the picker checks that the asking process is still there.
 #[cfg(unix)]
-fn wait_readable(fd: &impl rustix::fd::AsFd, deadline: Instant) -> bool {
+const PARENT_CHECK: Duration = Duration::from_millis(250);
+
+/// Whether input is ready before `deadline`. False at the deadline, or once `parent` is gone:
+/// the hook can be killed before it closes the popup.
+#[cfg(unix)]
+fn wait_readable(
+    fd: &impl rustix::fd::AsFd,
+    deadline: Instant,
+    parent: Option<rustix::process::Pid>,
+) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     loop {
+        if parent.is_some_and(|p| rustix::process::test_kill_process(p).is_err()) {
+            return false;
+        }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
         if left.is_zero() {
             return false;
         }
-        let ts = Timespec::try_from(left).unwrap_or(Timespec {
+        let slice = if parent.is_some() {
+            left.min(PARENT_CHECK)
+        } else {
+            left
+        };
+        let ts = Timespec::try_from(slice).unwrap_or(Timespec {
             tv_sec: i64::MAX,
             tv_nsec: 0,
         });
         let mut fds = [PollFd::new(fd, PollFlags::IN)];
         match poll(&mut fds, Some(&ts)) {
-            Ok(0) => return false,
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
             Ok(_) => return true,
-            Err(rustix::io::Errno::INTR) => {}
             Err(_) => return false,
         }
     }
@@ -95,6 +115,7 @@ fn wait_readable(fd: &impl rustix::fd::AsFd, deadline: Instant) -> bool {
 struct TimedBytes<R> {
     reader: R,
     deadline: Instant,
+    parent: Option<rustix::process::Pid>,
 }
 
 #[cfg(unix)]
@@ -102,7 +123,7 @@ impl<R: Read + rustix::fd::AsFd> Iterator for TimedBytes<R> {
     type Item = u8;
 
     fn next(&mut self) -> Option<u8> {
-        if !wait_readable(&self.reader, self.deadline) {
+        if !wait_readable(&self.reader, self.deadline, self.parent) {
             return None;
         }
         let mut b = [0u8; 1];
@@ -421,10 +442,44 @@ mod tests {
         let mut bytes = TimedBytes {
             reader,
             deadline: Instant::now() + Duration::from_millis(80),
+            parent: None,
         };
         assert_eq!(bytes.next(), Some(b'1'));
         let started = Instant::now();
         assert_eq!(bytes.next(), None);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_bytes_stops_when_the_parent_is_gone() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let me = rustix::process::getpid();
+        let mut alive = TimedBytes {
+            reader,
+            deadline: Instant::now() + Duration::from_millis(400),
+            parent: Some(me),
+        };
+        let started = Instant::now();
+        assert_eq!(alive.next(), None);
+        assert!(
+            started.elapsed() >= Duration::from_millis(350),
+            "a live parent keeps it up"
+        );
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        child.wait().unwrap();
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let mut gone = TimedBytes {
+            reader,
+            deadline: Instant::now() + Duration::from_secs(10),
+            parent: rustix::process::Pid::from_raw(pid),
+        };
+        let started = Instant::now();
+        assert_eq!(gone.next(), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

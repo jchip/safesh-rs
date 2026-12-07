@@ -64,7 +64,7 @@ impl fmt::Debug for Reply {
     reason = "iced passes the subscription data by reference"
 )]
 pub fn listen(state_dir: &std::path::PathBuf) -> impl iced::futures::Stream<Item = Event> + use<> {
-    let path = dash::socket_path(state_dir);
+    let path = dash::socket_path(state_dir, dash::App::Dash);
     iced::stream::channel(16, async move |out: mpsc::Sender<Event>| {
         // Left by an app that died. The app lock keeps a running one from being cut off.
         let _ = std::fs::remove_file(&path);

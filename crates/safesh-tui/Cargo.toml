@@ -1,0 +1,23 @@
+[package]
+name = "safesh-tui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "safesh-tui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+safesh-approval = { path = "../safesh-approval" }
+safesh-policy = { path = "../safesh-policy" }
+ratatui = "0.30"
+crossterm = "0.29"
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

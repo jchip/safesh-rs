@@ -56,15 +56,15 @@ pub struct EnvConfig {
     pub allow_read_all: Option<bool>,
 }
 
-/// Approval channel names this version knows.
-/// `dashboard` is first: it is only available while the `safesh-dash` app runs.
-pub const KNOWN_APPROVAL_CHANNELS: &[&str] = &["dashboard", "toa", "ask", "tmux", "gui"];
+/// Approval channel names this version knows. A prompt shows on every available one at once.
+/// `dashboard` and `tui` are only available while the `safesh-dash` or `safesh-tui` app runs.
+pub const KNOWN_APPROVAL_CHANNELS: &[&str] = &["dashboard", "tui", "toa", "ask", "tmux", "gui"];
 
 /// Interactive approval settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalConfig {
-    /// Channels to try in order. An empty list means text only.
+    /// Channels that may show a prompt, all at once. An empty list means text only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,7 +268,7 @@ mod tests {
         );
         assert_eq!(
             KNOWN_APPROVAL_CHANNELS,
-            &["dashboard", "toa", "ask", "tmux", "gui"]
+            &["dashboard", "tui", "toa", "ask", "tmux", "gui"]
         );
     }
 
@@ -277,7 +277,7 @@ mod tests {
         let resolved = ApprovalConfig::resolved(None);
         assert_eq!(
             resolved.channels,
-            vec!["dashboard", "toa", "ask", "tmux", "gui"]
+            vec!["dashboard", "tui", "toa", "ask", "tmux", "gui"]
         );
     }
 

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Channel, Choice, Env, Prompt, files, proc, ui};
@@ -23,11 +24,18 @@ impl Channel for Tmux {
         popup_can_show(&tmux, pane)
     }
 
-    fn ask(&self, env: &Env, prompt: &Prompt, deadline: Instant) -> Option<Choice> {
+    fn ask(
+        &self,
+        env: &Env,
+        prompt: &Prompt,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<Choice> {
         let pane = env.var("TMUX_PANE")?;
         let tmux = env.find_bin("tmux")?;
         let nonce = files::write_prompt(&env.state_dir, prompt)?;
-        let shown = proc::run(popup_cmd(&tmux, env, prompt, pane, deadline), deadline);
+        let popup = popup_cmd(&tmux, env, prompt, pane, deadline);
+        let shown = proc::run_cancel(popup, deadline, cancel);
         if shown.is_none() {
             // Killing the tmux client leaves the popup up, so close it explicitly.
             let mut close = Command::new(&tmux);
@@ -109,6 +117,8 @@ fn popup_cmd(tmux: &Path, env: &Env, prompt: &Prompt, pane: &str, deadline: Inst
         env.state_dir.to_string_lossy().as_ref(),
         "--deadline-ms",
         &deadline_ms.to_string(),
+        "--parent-pid",
+        &std::process::id().to_string(),
     ]
     .map(sh_quote)
     .join(" ");

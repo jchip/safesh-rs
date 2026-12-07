@@ -101,6 +101,26 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 - `~` is expanded. Lists from all config files are merged.
 - A project script with a `sh` or `bash` `#!` line runs inside safesh, so each command it calls is still checked.
 
+### Approval channels
+
+When a command needs your approval, safesh shows the prompt on every available channel at once. Answer on any one of them, and the prompt closes on all the others.
+
+| Channel | Shows when |
+|---|---|
+| `dashboard` | the `safesh-dash` desktop app runs |
+| `tui` | the `safesh-tui` terminal app runs |
+| `toa` | the agent runs in a TOA terminal |
+| `tmux` | the agent's pane is in an attached tmux session |
+| `gui` | a desktop is on screen and `safesh-dash` is not running |
+
+- `approval.channels` lists the channels that may show a prompt. The default is all of them. An empty list means the text menu only.
+- The tmux popup and the desktop dialog show one prompt at a time per machine, in arrival order. The dashboards and TOA show every waiting prompt at once.
+- With no answer, the agent gets the text menu, as before.
+
+```json
+{ "approval": { "channels": ["tui", "tmux"] } }
+```
+
 ### Approvals while a script runs
 
 Some blocks are only found while the script runs, such as a command name built at runtime or a write inside a nested script. safesh asks you then, through the same channels as before the run. If you allow, the script goes on from that point. It does not start over. Nested shells ask too.
@@ -114,7 +134,7 @@ Some blocks are only found while the script runs, such as a command name built a
 
 ### Approval sound
 
-safesh plays a chime when it shows an approval prompt (tmux popup, desktop dialog or TOA). It plays again every 5 seconds while the prompt waits, for up to 30 seconds. It stops when you answer.
+safesh plays a chime when it shows an approval prompt. It plays again every 5 seconds while the prompt waits, for up to 30 seconds. It stops when you answer. When `safesh-dash` shows the prompt, the dash plays its own sound instead.
 
 ```json
 { "approval": { "sound": "/System/Library/Sounds/Ping.aiff" } }
@@ -137,19 +157,34 @@ The install puts it in `~/.cargo/bin`. Run the same install again to update it.
 
 On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.app`, so Spotlight and Launchpad can start it. The bundle runs the installed binary, so a later `cargo install` updates it too. The app sets its own Dock icon however it is started.
 
-- While it runs, every hook sends its prompt there first (channel `dashboard`). When it isn't running, prompts go to the other channels as before.
+- While it runs, every prompt shows there (channel `dashboard`), along with the other available channels except the desktop dialog.
 - On macOS and Linux the hook hands the prompt over the dash's Unix socket and waits there for the answer, so it shows at once. If the hook can't connect, it uses files that the dash checks every 200ms. Windows always uses the files.
 - The first tab, **All sessions**, lists every waiting prompt, grouped by agent session. Double-click a prompt, or select it with the arrow keys and press Enter, to open its review screen. Answering goes back to the list. So does **Back** or Esc, without an answer.
 - Each session also has its own tab, labeled with its tmux pane or directory and the start of its session id. In a session tab, prompts queue oldest first and the top one is open. Click another in the list, or use the arrow keys, to look at it. When a session tab has nothing left waiting, it moves to a tab that does.
-- `safesh install claude` also adds a `PermissionRequest` hook for every tool, so Claude Code's own permission prompts (Edit, Write, WebFetch, MCP tools and so on) show in the dash too. Claude still shows its terminal prompt at the same time, and the first answer wins. "Allow for session" saves the rules Claude suggests for that session only. When the dash isn't running, the hook does nothing. Questions (`AskUserQuestion`) and plan approval (`ExitPlanMode`) stay in the terminal, and so does the folder-trust dialog, which no hook sees.
+- `safesh install claude` also adds a `PermissionRequest` hook for every tool, so Claude Code's own permission prompts (Edit, Write, WebFetch, MCP tools and so on) show on the approval channels too, except TOA. Claude still shows its terminal prompt at the same time, and the first answer wins. When you answer in the terminal, Claude stops the hook, and the prompt closes on the channels. "Allow for session" saves the rules Claude suggests for that session only. Questions (`AskUserQuestion`) and plan approval (`ExitPlanMode`) stay in the terminal, and so does the folder-trust dialog, which no hook sees.
 - Answered prompts, and prompts that expired unanswered, move to the History list below. Click one to see it and what happened. History is kept in memory only, so it is gone when you quit the app.
 - Drag the divider to resize the list. The command shows in a box where you can select and copy it.
 - Answer with a button or keys `1`-`5`. Keys work only after you click in the window, and stop again when it loses focus. So keys meant for another app can't answer a prompt when the window pops up. Choices are also ignored for 1 second after a prompt opens.
 - The window comes to the front when a prompt arrives, and the chime plays. The app plays the global `approval.sound`; project configs don't change it.
 - With a custom `approval.channels` list, add `"dashboard"` to use it.
 - It detaches from the shell, so the command returns at once. Pass `--foreground` to keep it attached and see its errors.
-- Only one copy runs at a time. Closing the window sends waiting prompts back to the other channels.
+- Only one copy runs at a time. Closing the window drops its waiting prompts. They stay on the other channels.
 - macOS is the tested platform.
+
+### Terminal dashboard
+
+`safesh-tui` is the terminal version of the dashboard. Run it in any terminal or tmux pane:
+
+```sh
+cargo install --locked --path crates/safesh-tui
+safesh-tui
+```
+
+- While it runs, every prompt shows there too (channel `tui`). It can run at the same time as `safesh-dash`.
+- Waiting prompts are listed oldest first, with History below. The right side shows the selected prompt in full.
+- Up and Down, or `j` and `k`, select a prompt. PgUp and PgDn scroll its detail. Keys `1`-`5` answer it. Keys are ignored for 1 second after the selected prompt changes. `q` or Ctrl-C quits.
+- It plays no sound. The hook plays the chime unless `safesh-dash` also shows the prompt.
+- With a custom `approval.channels` list, add `"tui"` to use it.
 
 ### State dir
 

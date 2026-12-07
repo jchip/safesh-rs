@@ -1,4 +1,5 @@
-//! Files the hook and the `safesh-dash` app share, under `<state>/approvals-dash/`.
+//! Files the hook and a dashboard app share: `safesh-dash` under `<state>/approvals-dash/`,
+//! and `safesh-tui` under `<state>/approvals-tui/`. Both apps speak the same protocol.
 //!
 //! The app holds an OS lock on `app.lock` while it runs. On Unix it also listens on `dash.sock`:
 //! the hook sends one [`SockRequest`] line and waits on the connection for one [`SockAnswer`]
@@ -19,9 +20,21 @@ use crate::{Choice, Prompt};
 
 const PROMPT_EXT: &str = ".prompt.json";
 
+/// Which dashboard app. Each has its own dir, lock and socket, so both can run at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum App {
+    /// `safesh-dash`, the desktop app.
+    Dash,
+    /// `safesh-tui`, the terminal app.
+    Tui,
+}
+
 #[must_use]
-pub fn dir(state_dir: &Path) -> PathBuf {
-    state_dir.join("approvals-dash")
+pub fn dir(state_dir: &Path, app: App) -> PathBuf {
+    state_dir.join(match app {
+        App::Dash => "approvals-dash",
+        App::Tui => "approvals-tui",
+    })
 }
 
 /// A waiting prompt, as the hook wrote it.
@@ -57,22 +70,22 @@ struct AnswerFile {
     choice: Choice,
 }
 
-fn prompt_path(state_dir: &Path, id: &str) -> PathBuf {
-    dir(state_dir).join(format!("{id}{PROMPT_EXT}"))
+fn prompt_path(state_dir: &Path, app: App, id: &str) -> PathBuf {
+    dir(state_dir, app).join(format!("{id}{PROMPT_EXT}"))
 }
 
-fn answer_path(state_dir: &Path, id: &str) -> PathBuf {
-    dir(state_dir).join(format!("{id}.answer.json"))
+fn answer_path(state_dir: &Path, app: App, id: &str) -> PathBuf {
+    dir(state_dir, app).join(format!("{id}.answer.json"))
 }
 
 /// Where the app listens on Unix.
 #[must_use]
-pub fn socket_path(state_dir: &Path) -> PathBuf {
-    dir(state_dir).join("dash.sock")
+pub fn socket_path(state_dir: &Path, app: App) -> PathBuf {
+    dir(state_dir, app).join("dash.sock")
 }
 
-fn lock_path(state_dir: &Path) -> PathBuf {
-    dir(state_dir).join("app.lock")
+fn lock_path(state_dir: &Path, app: App) -> PathBuf {
+    dir(state_dir, app).join("app.lock")
 }
 
 #[must_use]
@@ -114,14 +127,14 @@ pub struct AppLock {
 
 /// Takes the app lock. `None` if another app holds it or the dir can't be made.
 #[must_use]
-pub fn lock_app(state_dir: &Path) -> Option<AppLock> {
-    ensure_dir(&dir(state_dir)).ok()?;
+pub fn lock_app(state_dir: &Path, app: App) -> Option<AppLock> {
+    ensure_dir(&dir(state_dir, app)).ok()?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(lock_path(state_dir))
+        .open(lock_path(state_dir, app))
         .ok()?;
     file.try_lock().ok()?;
     Some(AppLock { _file: file })
@@ -129,8 +142,11 @@ pub fn lock_app(state_dir: &Path) -> Option<AppLock> {
 
 /// Whether an app holds the lock right now.
 #[must_use]
-pub fn app_running(state_dir: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().write(true).open(lock_path(state_dir)) else {
+pub fn app_running(state_dir: &Path, app: App) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .open(lock_path(state_dir, app))
+    else {
         return false;
     };
     // Taking the lock means nobody holds it. It is freed again when `file` drops.
@@ -139,11 +155,16 @@ pub fn app_running(state_dir: &Path) -> bool {
 
 /// Hook side: queues `prompt` and returns the nonce its answer must carry.
 #[must_use]
-pub fn write_prompt(state_dir: &Path, prompt: &Prompt, deadline_ms: u64) -> Option<String> {
+pub fn write_prompt(
+    state_dir: &Path,
+    app: App,
+    prompt: &Prompt,
+    deadline_ms: u64,
+) -> Option<String> {
     check_id(&prompt.id).ok()?;
-    let d = dir(state_dir);
+    let d = dir(state_dir, app);
     ensure_dir(&d).ok()?;
-    clear(state_dir, &prompt.id);
+    clear(state_dir, app, &prompt.id);
     let file = PromptFile {
         prompt: prompt.clone(),
         nonce: crate::nonce(),
@@ -151,30 +172,31 @@ pub fn write_prompt(state_dir: &Path, prompt: &Prompt, deadline_ms: u64) -> Opti
         deadline_ms,
     };
     let body = serde_json::to_vec(&file).ok()?;
-    write_atomic(&d, &prompt_path(state_dir, &prompt.id), &body)?;
+    write_atomic(&d, &prompt_path(state_dir, app, &prompt.id), &body)?;
     Some(file.nonce)
 }
 
 /// Hook side: the answer, if one with the right nonce is there. Leaves the files in place.
 #[must_use]
-pub fn read_answer(state_dir: &Path, id: &str, nonce: &str) -> Option<Choice> {
-    let a: AnswerFile = serde_json::from_slice(&fs::read(answer_path(state_dir, id)).ok()?).ok()?;
+pub fn read_answer(state_dir: &Path, app: App, id: &str, nonce: &str) -> Option<Choice> {
+    let a: AnswerFile =
+        serde_json::from_slice(&fs::read(answer_path(state_dir, app, id)).ok()?).ok()?;
     (a.nonce == nonce).then_some(a.choice)
 }
 
 /// Removes a prompt and its answer.
-pub fn clear(state_dir: &Path, id: &str) {
+pub fn clear(state_dir: &Path, app: App, id: &str) {
     if check_id(id).is_err() {
         return;
     }
-    let _ = fs::remove_file(prompt_path(state_dir, id));
-    let _ = fs::remove_file(answer_path(state_dir, id));
+    let _ = fs::remove_file(prompt_path(state_dir, app, id));
+    let _ = fs::remove_file(answer_path(state_dir, app, id));
 }
 
 /// App side: prompts still waiting, oldest first. Prompts past their deadline are removed.
 #[must_use]
-pub fn list_prompts(state_dir: &Path) -> Vec<PromptFile> {
-    let Ok(entries) = fs::read_dir(dir(state_dir)) else {
+pub fn list_prompts(state_dir: &Path, app: App) -> Vec<PromptFile> {
+    let Ok(entries) = fs::read_dir(dir(state_dir, app)) else {
         return Vec::new();
     };
     let now = now_ms();
@@ -183,17 +205,17 @@ pub fn list_prompts(state_dir: &Path) -> Vec<PromptFile> {
             let name = e.ok()?.file_name().into_string().ok()?;
             let id = name.strip_suffix(PROMPT_EXT)?;
             check_id(id).ok()?;
-            let body = fs::read(prompt_path(state_dir, id)).ok()?;
+            let body = fs::read(prompt_path(state_dir, app, id)).ok()?;
             let p: PromptFile = serde_json::from_slice(&body).ok()?;
             if p.prompt.id != id {
                 return None;
             }
             if p.deadline_ms <= now {
-                clear(state_dir, id);
+                clear(state_dir, app, id);
                 return None;
             }
             // Answered, and the hook hasn't picked it up yet.
-            if answer_path(state_dir, id).exists() {
+            if answer_path(state_dir, app, id).exists() {
                 return None;
             }
             Some(p)
@@ -205,14 +227,24 @@ pub fn list_prompts(state_dir: &Path) -> Vec<PromptFile> {
 
 /// App side: answers a prompt.
 #[must_use]
-pub fn write_answer(state_dir: &Path, id: &str, nonce: &str, choice: Choice) -> Option<()> {
+pub fn write_answer(
+    state_dir: &Path,
+    app: App,
+    id: &str,
+    nonce: &str,
+    choice: Choice,
+) -> Option<()> {
     check_id(id).ok()?;
     let body = serde_json::to_vec(&AnswerFile {
         nonce: nonce.to_string(),
         choice,
     })
     .ok()?;
-    write_atomic(&dir(state_dir), &answer_path(state_dir, id), &body)
+    write_atomic(
+        &dir(state_dir, app),
+        &answer_path(state_dir, app, id),
+        &body,
+    )
 }
 
 #[cfg(test)]
@@ -236,35 +268,45 @@ mod tests {
     #[test]
     fn lock_shows_app_running() {
         let t = tempfile::tempdir().unwrap();
-        assert!(!app_running(t.path()));
-        let lock = lock_app(t.path()).unwrap();
-        assert!(app_running(t.path()));
-        assert!(lock_app(t.path()).is_none(), "a second app must not start");
+        assert!(!app_running(t.path(), App::Dash));
+        let lock = lock_app(t.path(), App::Dash).unwrap();
+        assert!(app_running(t.path(), App::Dash));
+        assert!(
+            lock_app(t.path(), App::Dash).is_none(),
+            "a second app must not start"
+        );
+        assert!(
+            !app_running(t.path(), App::Tui),
+            "each app has its own lock"
+        );
         drop(lock);
-        assert!(!app_running(t.path()));
+        assert!(!app_running(t.path(), App::Dash));
     }
 
     #[test]
     fn round_trip_needs_the_nonce() {
         let t = tempfile::tempdir().unwrap();
         let s = t.path();
-        let nonce = write_prompt(s, &prompt("a1"), now_ms() + 60_000).unwrap();
-        let listed = list_prompts(s);
+        let nonce = write_prompt(s, App::Dash, &prompt("a1"), now_ms() + 60_000).unwrap();
+        let listed = list_prompts(s, App::Dash);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].nonce, nonce);
-        assert!(read_answer(s, "a1", &nonce).is_none());
+        assert!(read_answer(s, App::Dash, "a1", &nonce).is_none());
 
-        write_answer(s, "a1", "wrong", Choice::Once).unwrap();
-        assert!(read_answer(s, "a1", &nonce).is_none());
-        write_answer(s, "a1", &nonce, Choice::Project).unwrap();
-        assert_eq!(read_answer(s, "a1", &nonce), Some(Choice::Project));
+        write_answer(s, App::Dash, "a1", "wrong", Choice::Once).unwrap();
+        assert!(read_answer(s, App::Dash, "a1", &nonce).is_none());
+        write_answer(s, App::Dash, "a1", &nonce, Choice::Project).unwrap();
+        assert_eq!(
+            read_answer(s, App::Dash, "a1", &nonce),
+            Some(Choice::Project)
+        );
         assert!(
-            list_prompts(s).is_empty(),
+            list_prompts(s, App::Dash).is_empty(),
             "answered prompts leave the queue"
         );
 
-        clear(s, "a1");
-        assert!(fs::read_dir(dir(s)).unwrap().all(|e| {
+        clear(s, App::Dash, "a1");
+        assert!(fs::read_dir(dir(s, App::Dash)).unwrap().all(|e| {
             let n = e.unwrap().file_name();
             n == "app.lock" || !n.to_string_lossy().contains("a1")
         }));
@@ -275,12 +317,15 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = t.path();
         let later = now_ms() + 60_000;
-        let _ = write_prompt(s, &prompt("b"), later).unwrap();
+        let _ = write_prompt(s, App::Dash, &prompt("b"), later).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let _ = write_prompt(s, &prompt("a"), later).unwrap();
-        let _ = write_prompt(s, &prompt("old"), now_ms()).unwrap();
-        let ids: Vec<String> = list_prompts(s).into_iter().map(|p| p.prompt.id).collect();
+        let _ = write_prompt(s, App::Dash, &prompt("a"), later).unwrap();
+        let _ = write_prompt(s, App::Dash, &prompt("old"), now_ms()).unwrap();
+        let ids: Vec<String> = list_prompts(s, App::Dash)
+            .into_iter()
+            .map(|p| p.prompt.id)
+            .collect();
         assert_eq!(ids, ["b", "a"]);
-        assert!(!prompt_path(s, "old").exists());
+        assert!(!prompt_path(s, App::Dash, "old").exists());
     }
 }

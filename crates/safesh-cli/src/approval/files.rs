@@ -7,6 +7,7 @@ use safesh_policy::compat::fs::{DirBuilderExt, OpenOptionsExt};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,8 +39,13 @@ pub struct Queue {
 impl Queue {
     /// Joins the queue and waits until this prompt is first in line. Tickets sort by arrival
     /// time, so prompts show in order. Tickets whose process died are removed. Returns `None`
-    /// if `give_up_at` passes first.
-    pub fn wait_turn(state_dir: &Path, id: &str, give_up_at: Instant) -> Option<Self> {
+    /// if `give_up_at` passes or `cancel` is set first.
+    pub fn wait_turn(
+        state_dir: &Path,
+        id: &str,
+        give_up_at: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
         check_id(id).ok()?;
         // `approvals-ui` first: on Windows only the dirs passed to `ensure_dir` are restricted,
         // and the lock file lives there.
@@ -68,7 +74,7 @@ impl Queue {
                     _lock: lock,
                 });
             }
-            if Instant::now() >= give_up_at {
+            if Instant::now() >= give_up_at || cancel.load(Ordering::Relaxed) {
                 let _ = fs::remove_file(&ticket);
                 return None;
             }

@@ -4,6 +4,7 @@
 //! block is granted for the rest of this run, and the run goes on.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
@@ -219,6 +220,7 @@ impl PolicyGate {
             &prompt,
             timing,
             &ctx.approval.sound,
+            &AtomicBool::new(false),
         );
         trace::event(
             "approval.end",
