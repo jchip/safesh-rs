@@ -19,7 +19,7 @@ WSL2 was not tested. The WSL Rust is 1.88, and the workspace needs 1.89 (`File::
 | `safesh-policy/src/host.rs` | `rustix::process::getuid` | uid `0` |
 | `safesh-policy/src/scratchpad.rs` | `MetadataExt::uid` | `owns_claude_dir` returned false at first; item 5 checks the dir owner's SID |
 | `safesh-hooks/src/approval.rs`, `safesh-cli/src/approval/{files,once}.rs` | `.mode(0o600/0o700)`, `Permissions::from_mode` | `safesh_policy::compat::fs`: `.mode()` is a no-op; item 4 adds an owner-only DACL on the dirs |
-| `safesh-cli/src/approval/files.rs` | `test_kill_process` for queue-ticket liveness | `compat::pid_alive` returns true for any pid > 0 |
+| `safesh-cli/src/approval/files.rs` | `test_kill_process` for queue-ticket liveness | `compat::pid_alive` opens the process and checks it hasn't exited (2026-12-07). A process it can't open counts as alive. |
 | `safesh-cli/src/approval/mod.rs` | exec bit in `find_bin` | any file counts; on Windows the only bin dir is the system PowerShell dir (item 6) |
 | `safesh-exec/src/lib.rs` | SIGUSR1 to parent safesh pids | none at first; item 3 now terminates them |
 

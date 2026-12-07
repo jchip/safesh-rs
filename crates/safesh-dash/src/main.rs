@@ -420,7 +420,13 @@ impl App {
         let newest = items
             .iter()
             .rev()
-            .find(|p| !self.queue.items.iter().any(|old| old.prompt.id == p.prompt.id))
+            .find(|p| {
+                !self
+                    .queue
+                    .items
+                    .iter()
+                    .any(|old| old.prompt.id == p.prompt.id)
+            })
             .cloned();
         let arrived = self.queue.set(items, now);
         platform_set_waiting(self.queue.items.len());
@@ -537,10 +543,9 @@ impl App {
         };
         let mut root = column![self.tab_bar(), rule::horizontal(1), body];
         if let Some(detail) = &self.alert {
-            root = root.push(rule::horizontal(1)).push(alert_banner(
-                detail,
-                self.queue.items.len(),
-            ));
+            root = root
+                .push(rule::horizontal(1))
+                .push(alert_banner(detail, self.queue.items.len()));
         }
         let highlighted = self.alert.is_some();
         container(root)
@@ -965,9 +970,7 @@ fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, 
                 button::Status::Hovered | button::Status::Pressed => {
                     (Some(p.danger.weak.color.into()), p.danger.weak.text)
                 }
-                button::Status::Active | button::Status::Disabled => {
-                    (None, p.secondary.base.color)
-                }
+                button::Status::Active | button::Status::Disabled => (None, p.secondary.base.color),
             };
             button::Style {
                 background,

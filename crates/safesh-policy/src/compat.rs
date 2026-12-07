@@ -91,10 +91,9 @@ pub fn pid_alive(pid: i32) -> bool {
             Err(rustix::io::Errno::SRCH)
         )
     }
-    // SPIKE(windows): no liveness check; stale queue tickets are never reaped.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        pid > 0
+        u32::try_from(pid).is_ok_and(|p| p > 0 && win::pid_alive(p))
     }
 }
 
@@ -114,7 +113,9 @@ mod win {
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, LocalFree, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
@@ -141,6 +142,20 @@ mod win {
             unsafe {
                 CloseHandle(self.0);
             }
+        }
+    }
+
+    /// False only when no process has `pid`, or it has exited. A process we may not open
+    /// counts as alive, so nothing in use is ever cleaned up by mistake.
+    pub(super) fn pid_alive(pid: u32) -> bool {
+        // SAFETY: plain Win32 calls with no pointers; the handle is checked for null.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let h = Handle(h);
+            WaitForSingleObject(h.0, 0) == WAIT_TIMEOUT
         }
     }
 

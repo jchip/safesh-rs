@@ -199,7 +199,10 @@ fn set_dock_icon(mtm: MainThreadMarker, image: &NSImage) {
     unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(image)) };
 }
 
-#[allow(unsafe_code, reason = "NSControl setTarget/setAction have no safe bindings")]
+#[allow(
+    unsafe_code,
+    reason = "NSControl setTarget/setAction have no safe bindings"
+)]
 fn wire_activate(button: &NSButton, target: &ActionTarget) {
     // SAFETY: `target` is retained in `MacState` for the lifetime of the app and implements
     // `activate:` with a single `Option<&AnyObject>` sender parameter.
@@ -252,11 +255,7 @@ fn update_status_button(button: &NSButton, count: usize) {
     }
 }
 
-fn build_toast(
-    mtm: MainThreadMarker,
-    icon: Option<&NSImage>,
-    target: &ActionTarget,
-) -> Toast {
+fn build_toast(mtm: MainThreadMarker, icon: Option<&NSImage>, target: &ActionTarget) -> Toast {
     let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(TOAST_W, TOAST_H));
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -380,5 +379,8 @@ fn top_right_frame(mtm: MainThreadMarker) -> Option<CGRect> {
     let visible = screen.visibleFrame();
     let x = visible.origin.x + visible.size.width - TOAST_W - TOAST_MARGIN;
     let y = visible.origin.y + visible.size.height - TOAST_H - TOAST_MARGIN;
-    Some(CGRect::new(CGPoint::new(x, y), CGSize::new(TOAST_W, TOAST_H)))
+    Some(CGRect::new(
+        CGPoint::new(x, y),
+        CGSize::new(TOAST_W, TOAST_H),
+    ))
 }
