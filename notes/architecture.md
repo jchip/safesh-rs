@@ -127,7 +127,7 @@ Costs and how we handle them:
 | Exec | `PolicyLauncher` implements brush's `ProcessLauncher`. It is passed as an `Arc` through the shell builder. `LaunchRequest` gives the resolved program, argv0, expanded args, full env and cwd. |
 | Redirects and `source` | brush routes all of them through the private `Shell::open_file`. A 31-line patch adds a default `ProcessLauncher::check_open(path, write)` and calls it at 3 sites. It goes upstream as a PR. Until it lands, `vendor/brush-core` carries it, and a `[patch]` section points the pinned brush git source at that copy. |
 | Nested shells | The launcher rewrites a `bash`, `sh`, `dash` or `zsh` exec to `safesh shell <bash args>`. A zsh script is expected to be bash and runs as bash, passing session, base cwd and script id through env. The child is a real process, so PIDs, fds and job control stay native. Cost is about 8 ms per nested shell. A shell started by a wrapper such as `env bash -c` is not re-routed, so it gets a normal run check. |
-| Trusted env | A nested safesh never reads policy or channel inputs from the script's env, since the script can change it. The top-level run takes `HOME`, `PATH`, `TMPDIR`, `XDG_CONFIG_HOME`, `SAFESH_STATE_DIR`, `CLAUDE_PROJECT_DIR` and the channel vars from its own start env, and the launcher sets them on every nested safesh as `SAFESH_HOST_<KEY>`, over anything the script set (`host::host_var`). The script's own values still reach the programs it runs. A direct `safesh` exec gets the same env. A `safesh` started by a wrapper (`env HOME=x safesh ...`) would keep the script's env, so the spec table asks for it. |
+| Trusted env | A nested safesh never reads policy or channel inputs from the script's env, since the script can change it. The top-level run takes `HOME`, `PATH`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `SAFESH_STATE_DIR`, `CLAUDE_PROJECT_DIR` and the channel vars from its own start env, and the launcher sets them on every nested safesh as `SAFESH_HOST_<KEY>`, over anything the script set (`host::host_var`). The script's own values still reach the programs it runs. A direct `safesh` exec gets the same env. A `safesh` started by a wrapper (`env HOME=x safesh ...`) would keep the script's env, so the spec table asks for it. |
 | Abort | A runtime deny prints the message, flushes stdout and exits 126. Pipeline stages see a closed pipe. A nested shell also sends SIGUSR1 to its parent safesh (`SAFESH_PARENT_PID`), which exits 126 the same way, so a denial anywhere stops the whole run. |
 | Builtins | brush's in-process coreutils builtins stay off, so file-changing tools are always real execs. |
 
@@ -180,13 +180,13 @@ Planned modules in `safesh-policy`:
 | Project config | `<project>/.config/safesh/config.json` | user |
 | Local config | `<project>/.config/safesh/config.local.json` | user, retry choice 2 |
 | Session grants | `<project>/.temp/safesh/session-<id>.json` | retry choice 3 |
-| Pending | `/tmp/safesh/pending/pending-<id>.json`, `pending-path-<id>.json` | hook and run on deny; 5-minute TTL |
-| Script cache | `/tmp/safesh/scripts/script-<id>.sh`, id = 16 hex of sha256 | hook, on allow and on deny (retry reruns it) |
-| Event log | `/tmp/safesh/log/<date>.jsonl` | hook, run, retry, shell; 7-day retention |
-| Active status | `/tmp/safesh/active/<pid>.json` | hook, run, retry, shell, while running |
-| Codex approvals | `/tmp/safesh/approvals/` | Codex hook; mode 0600 |
+| Pending | `<state>/pending/pending-<id>.json`, `pending-path-<id>.json` | hook and run on deny; 5-minute TTL; pruned after 1 day |
+| Script cache | `<state>/scripts/script-<id>.sh`, id = 16 hex of sha256 | hook, on allow and on deny (retry reruns it); pruned after 7 days |
+| Event log | `<state>/log/<date>.jsonl` | hook, run, retry, shell; 7-day retention |
+| Active status | `<state>/active/<pid>.json` | hook, run, retry, shell, while running; a dead pid's file is pruned after 1 day |
+| Codex approvals | `<state>/approvals/` | Codex hook; mode 0600 |
 
-`SAFESH_STATE_DIR` replaces `/tmp/safesh` for every state file.
+`<state>` is `$SAFESH_STATE_DIR`, else `$XDG_STATE_HOME/safesh`, else `~/.local/state/safesh` (`%TEMP%\safesh` on Windows). It was `/tmp/safesh` until 2026-12-06. macOS deletes `/tmp` files unchanged for 3 days, which removed the dashboard's lock file while the app ran. The prune runs when a new day's log file starts (`trace::prune`), since no OS cleaner covers the new location.
 
 ## 9. Chosen crates
 

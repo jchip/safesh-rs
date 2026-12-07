@@ -178,7 +178,7 @@ fn append(state_dir: &Path, line: &Value) -> std::io::Result<()> {
     private_dir(&dir)?;
     let path = dir.join(format!("{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
     if !path.exists() {
-        prune(&dir);
+        prune(state_dir);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -191,8 +191,44 @@ fn append(state_dir: &Path, line: &Value) -> std::io::Result<()> {
     f.write_all(text.as_bytes())
 }
 
+/// Runs when a new day's log starts. Nothing else cleans the state dir, so this removes old logs,
+/// cached scripts, pending files long past their 5-minute TTL, and status files of dead processes.
+/// A dead process's status file stays a day, so `safesh status` can still show that it died.
+fn prune(state_dir: &Path) {
+    prune_logs(&log_dir(state_dir));
+    let ago = |days: u64| {
+        std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(days * 86_400))
+            .unwrap_or(std::time::UNIX_EPOCH)
+    };
+    let keep = ago(KEEP_DAYS.unsigned_abs());
+    remove_older(&crate::cache::scripts_dir(state_dir), keep, |_| true);
+    remove_older(&state_dir.join("pending"), ago(1), |_| true);
+    remove_older(&active_dir(state_dir), ago(1), |name| {
+        name.strip_suffix(".json")
+            .and_then(|pid| pid.parse().ok())
+            .is_none_or(|pid| !safesh_policy::compat::pid_alive(pid))
+    });
+}
+
+/// Removes files in `dir` last changed before `cutoff` whose name passes `pick`.
+fn remove_older(dir: &Path, cutoff: std::time::SystemTime, pick: impl Fn(&str) -> bool) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff);
+        if old && pick(&e.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Removes log files older than `KEEP_DAYS`.
-fn prune(dir: &Path) {
+fn prune_logs(dir: &Path) {
     let cutoff = (chrono::Local::now() - chrono::Duration::days(KEEP_DAYS))
         .format("%Y-%m-%d")
         .to_string();
@@ -553,9 +589,44 @@ mod tests {
         for p in [&old, &today, &other] {
             std::fs::write(p, "").unwrap();
         }
-        prune(td.path());
+        prune_logs(td.path());
         assert!(!old.exists());
         assert!(today.exists());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn prune_removes_old_scripts_pending_and_dead_status_files() {
+        let td = tempfile::tempdir().unwrap();
+        let state = td.path();
+        let file = |rel: &str, days_old: u64| {
+            let p = state.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(days_old * 86_400);
+            f.set_modified(t).unwrap();
+            p
+        };
+        let me = std::process::id();
+        // No process has pids this high.
+        let gone = [
+            file("scripts/script-old.sh", 8),
+            file("pending/pending-old.json", 2),
+            file("active/99999999.json", 2),
+        ];
+        let kept = [
+            file("scripts/script-new.sh", 6),
+            file("pending/pending-new.json", 0),
+            // Dead, but kept a day so `safesh status` can show it died.
+            file("active/99999998.json", 0),
+            file(&format!("active/{me}.json"), 2),
+        ];
+        prune(state);
+        for p in &gone {
+            assert!(!p.exists(), "{}", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "{}", p.display());
+        }
     }
 }

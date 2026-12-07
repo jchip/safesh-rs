@@ -71,7 +71,7 @@ PID    KIND  AGE    ID                SESSION   NOW
 
 `child` is the pid of the process the current step started. It shows `(exited)` once that process is gone, which means the shell has moved on. `output` is the file the run's stdout writes to, when it is a regular file, so `tail -f` shows what the run printed so far. Claude Code writes Bash output to such a file. A separate `stderr` line appears when stderr goes elsewhere.
 
-Events go to `/tmp/safesh/log/<date>.jsonl` (JSONL, readable with jq). Live status is in `/tmp/safesh/active/<pid>.json`. Logs older than 7 days are removed. `SAFESH_STATE_DIR` replaces `/tmp/safesh`.
+Events go to `~/.local/state/safesh/log/<date>.jsonl` (JSONL, readable with jq). Live status is in `~/.local/state/safesh/active/<pid>.json`. Logs older than 7 days are removed. See [State dir](#state-dir) to move it.
 
 ## Config
 
@@ -151,4 +151,8 @@ On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.a
 - Only one copy runs at a time. Closing the window sends waiting prompts back to the other channels.
 - macOS is the tested platform.
 
-State lives in `/tmp/safesh` (override with `SAFESH_STATE_DIR`).
+### State dir
+
+State lives in `$XDG_STATE_HOME/safesh`, which is `~/.local/state/safesh` when `XDG_STATE_HOME` isn't set. `SAFESH_STATE_DIR` overrides both. Windows uses `%TEMP%\safesh`. It holds the event log, the script cache, pending retries and the approval channels' files. Once a day safesh removes logs and cached scripts older than 7 days, and leftover pending and status files older than a day.
+
+Before 2026-12-06 the default was `/tmp/safesh`. macOS deletes files in `/tmp` that haven't changed in 3 days, which took the dashboard's lock file and sent prompts to other channels. Nothing is carried over from `/tmp/safesh`, and macOS cleans it up. When upgrading, reinstall `safesh` and `safesh-dash` together and restart the dashboard. An old dashboard with a new hook, or the reverse, looks in the wrong dir and gets no prompts.

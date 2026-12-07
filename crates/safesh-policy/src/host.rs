@@ -3,7 +3,7 @@
 //! Captured once per process with [`HostEnv::from_process`]. Tests build one directly.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEnv {
@@ -19,7 +19,8 @@ pub struct HostEnv {
     pub claude_project_dir: Option<PathBuf>,
     /// Real uid of this process.
     pub uid: u32,
-    /// Root for safesh state: pending files, script cache. `$SAFESH_STATE_DIR`, else `/tmp/safesh`.
+    /// Root for safesh state: pending files, script cache. `$SAFESH_STATE_DIR`, else
+    /// `$XDG_STATE_HOME/safesh` or `~/.local/state/safesh`.
     pub state_dir: PathBuf,
 }
 
@@ -38,6 +39,7 @@ pub const HOST_KEYS: &[&str] = &[
     "TEMP",
     "TMP",
     "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
     "PATH",
     "CLAUDE_PROJECT_DIR",
     "SAFESH_STATE_DIR",
@@ -79,8 +81,11 @@ impl HostEnv {
     #[must_use]
     pub fn from_process() -> Self {
         let var = host_var;
+        let home = home(&var);
         Self {
-            home: home(&var).unwrap_or_else(|| PathBuf::from("/")),
+            state_dir: var("SAFESH_STATE_DIR")
+                .map_or_else(|| default_state_dir(&var, home.as_deref()), PathBuf::from),
+            home: home.unwrap_or_else(|| PathBuf::from("/")),
             tmpdir: var("TMPDIR")
                 .or_else(|| if cfg!(windows) { var("TEMP") } else { None })
                 .map(PathBuf::from),
@@ -92,7 +97,6 @@ impl HostEnv {
             // Windows has no uid. Scratchpad trust there keys on `TEMP` and the dir owner instead.
             #[cfg(not(unix))]
             uid: 0,
-            state_dir: var("SAFESH_STATE_DIR").map_or_else(default_state_dir, PathBuf::from),
         }
     }
 }
@@ -111,14 +115,60 @@ fn home(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     .or_else(|| var("USERPROFILE").map(PathBuf::from))
 }
 
-/// `/tmp/safesh`. On Windows that would be `C:\tmp\safesh`, so the user temp dir is used instead.
-fn default_state_dir() -> PathBuf {
+/// `$XDG_STATE_HOME/safesh`, else `~/.local/state/safesh`. Not `/tmp`: macOS removes files there
+/// that haven't changed in 3 days, such as the dashboard's lock file while the app runs.
+/// `/tmp/safesh` is left only for a process with no home. Windows uses the user temp dir.
+fn default_state_dir(var: &impl Fn(&str) -> Option<OsString>, home: Option<&Path>) -> PathBuf {
     if cfg!(windows) {
-        host_var("TMP")
-            .or_else(|| host_var("TEMP"))
+        return var("TMP")
+            .or_else(|| var("TEMP"))
             .map_or_else(std::env::temp_dir, PathBuf::from)
-            .join("safesh")
-    } else {
-        PathBuf::from("/tmp/safesh")
+            .join("safesh");
+    }
+    let state_home = var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".local").join("state")));
+    state_home.map_or_else(|| PathBuf::from("/tmp/safesh"), |d| d.join("safesh"))
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    fn state_dir(vars: &[(&str, &str)], home: Option<&str>) -> PathBuf {
+        let var = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        default_state_dir(&var, home.map(Path::new))
+    }
+
+    #[test]
+    fn state_dir_is_under_home_local_state() {
+        assert_eq!(
+            state_dir(&[], Some("/Users/me")),
+            PathBuf::from("/Users/me/.local/state/safesh")
+        );
+    }
+
+    #[test]
+    fn xdg_state_home_wins_when_absolute() {
+        let home = Some("/Users/me");
+        assert_eq!(
+            state_dir(&[("XDG_STATE_HOME", "/xdg/state")], home),
+            PathBuf::from("/xdg/state/safesh")
+        );
+        // The XDG spec says to ignore a relative path.
+        assert_eq!(
+            state_dir(&[("XDG_STATE_HOME", "rel")], home),
+            PathBuf::from("/Users/me/.local/state/safesh")
+        );
+    }
+
+    #[test]
+    fn no_home_falls_back_to_tmp() {
+        assert_eq!(state_dir(&[], None), PathBuf::from("/tmp/safesh"));
     }
 }

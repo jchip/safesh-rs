@@ -158,7 +158,7 @@ Partial side effects are possible in this case. The pre-check keeps it rare.
 ### 6.2 State files
 
 - Session files keep their format and location: `<project>/.temp/safesh/session-<id>.json`.
-- Pending files keep their format: `/tmp/safesh/pending/`, with a 5-minute TTL.
+- Pending files keep their format: `<state>/pending/`, with a 5-minute TTL. `<state>` was `/tmp/safesh` and is now `~/.local/state/safesh` (see architecture.md).
 - Scratchpad trust rules port unchanged.
 - Worktree detection ports unchanged.
 - Only cwd persists between agent calls, through the `&& cd '<final>'` trailer, as today.

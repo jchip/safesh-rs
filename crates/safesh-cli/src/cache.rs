@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use safesh_policy::host::HostEnv;
 use sha2::{Digest, Sha256};
@@ -24,12 +24,13 @@ pub fn script_id(script: &str) -> String {
     out
 }
 
+pub fn scripts_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("scripts")
+}
+
 fn script_path(host: &HostEnv, id: &str) -> Result<PathBuf, String> {
     safesh_policy::state::temp::check_id(id).map_err(|e| e.to_string())?;
-    Ok(host
-        .state_dir
-        .join("scripts")
-        .join(format!("script-{id}.sh")))
+    Ok(scripts_dir(&host.state_dir).join(format!("script-{id}.sh")))
 }
 
 /// Stores `script` and returns its id.
