@@ -455,3 +455,86 @@ fn runtime_nested_shell_asks_and_goes_on() {
         "{args}"
     );
 }
+
+/// A program outside the workspace, run by its full path from a nested script, as a build
+/// script runs `/bin/launchctl` (SSH-747). Returns the full path, which is what the gate asks
+/// about and what the grant must hold.
+fn nested_outside_tool(t: &T) -> String {
+    let bin = t.e.outside.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let tool = bin.join("tool747");
+    fs::write(&tool, "#!/bin/sh\necho ran-tool747\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    t.e.write(
+        "nested.sh",
+        &format!(
+            "set -eu\nE=\"$({} 2>/dev/null || true)\"\necho \"got $E\"\n",
+            sh_word(&tool)
+        ),
+    );
+    tool.to_string_lossy().into_owned()
+}
+
+const NESTED_RUN: &str = "bash nested.sh; echo after";
+
+/// The answer saved the grant: the run went on, and the next identical run needs no prompt.
+fn assert_saved_and_next_run_allowed(t: &T, r: &Run, saved: &str, tool: &str) {
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    assert_eq!(r.stdout, "got ran-tool747\nafter\n", "{}", r.stderr);
+    assert!(!r.stderr.contains("DENIED"), "{}", r.stderr);
+    assert!(t.log().contains("start"), "no popup: {}", t.log());
+    assert!(saved.contains(&format!("\"{tool}\"")), "{saved}");
+    t.type_input("");
+    fs::remove_file(&t.log).unwrap();
+    let again = t.run(NESTED_RUN);
+    assert_eq!(again.code, 0, "{} {}", again.stdout, again.stderr);
+    assert_eq!(again.stdout, "got ran-tool747\nafter\n");
+    assert_eq!(t.log(), "", "the next run asked again");
+}
+
+#[test]
+fn runtime_nested_global_answer_saves_and_next_run_is_allowed() {
+    let t = T::new("4\n");
+    let tool = nested_outside_tool(&t);
+    let r = t.run(NESTED_RUN);
+    let g = fs::read_to_string(t.e.home.join(".config/safesh/config.json")).unwrap();
+    assert_saved_and_next_run_allowed(&t, &r, &g, &tool);
+}
+
+#[test]
+fn runtime_nested_project_answer_saves_and_next_run_is_allowed() {
+    let t = T::new("2\n");
+    let tool = nested_outside_tool(&t);
+    let r = t.run(NESTED_RUN);
+    let cfg = t.e.read_proj(".config/safesh/config.local.json");
+    assert_saved_and_next_run_allowed(&t, &r, &cfg, &tool);
+}
+
+/// The pre-check path of SSH-747: after answer 4 or 2, the hook allows the same command again
+/// without asking.
+#[test]
+fn hook_global_and_project_answers_allow_the_next_identical_command() {
+    for answer in ["4\n", "2\n"] {
+        let t = T::new(answer);
+        let tool = nested_outside_tool(&t);
+        let h = t.hook(&tool);
+        assert!(
+            h.command().contains("--pending "),
+            "{answer}: {} {}",
+            h.stdout,
+            h.stderr
+        );
+        let r = t.e.sh(&h.command());
+        assert_eq!(r.stdout.trim(), "ran-tool747", "{answer}: {}", r.stderr);
+        t.type_input("");
+        fs::remove_file(&t.log).unwrap();
+        let again = t.hook(&tool);
+        assert_eq!(again.decision(), "allow", "{answer}: {}", again.stdout);
+        assert!(
+            !again.command().contains("--pending "),
+            "{answer}: {}",
+            again.command()
+        );
+        assert_eq!(t.log(), "", "{answer}: the hook asked again");
+    }
+}
