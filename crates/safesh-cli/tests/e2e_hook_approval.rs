@@ -41,7 +41,10 @@ struct T {
 impl T {
     /// `input` is what the fake popup user types.
     fn new(input: &str) -> Self {
-        let e = Env::new();
+        Self::with_env(input, Env::new())
+    }
+
+    fn with_env(input: &str, e: Env) -> Self {
         let bin = e.root.join("fakebin");
         fs::create_dir(&bin).unwrap();
         let p = bin.join("tmux");
@@ -537,4 +540,34 @@ fn hook_global_and_project_answers_allow_the_next_identical_command() {
         );
         assert_eq!(t.log(), "", "{answer}: the hook asked again");
     }
+}
+
+/// A runtime "allow for session" for a program the script names bare, found on PATH, covers
+/// the hook's pre-check of that name too: the next command that uses it is not asked again.
+#[test]
+fn runtime_session_answer_for_path_name_covers_the_hook() {
+    let e = Env::new();
+    let bin = e.outside.join("bin");
+    let e = e.with_path_prefix(bin.clone());
+    let t = T::with_env("3\n", e);
+    fs::create_dir(&bin).unwrap();
+    let tool = bin.join("tool748");
+    fs::write(&tool, "#!/bin/sh\necho ran-tool748\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    t.e.write("nested.sh", "set -eu\ntool748\n");
+    let r = t.run("bash nested.sh");
+    assert_eq!(r.stdout, "ran-tool748\n", "{}", r.stderr);
+    assert!(t.log().contains("start"), "no popup: {}", t.log());
+    let saved = t.e.read_proj(".temp/safesh/session-s1.json");
+    assert!(saved.contains("\"tool748\""), "{saved}");
+    t.type_input("");
+    fs::remove_file(&t.log).unwrap();
+    let again = t.hook("tool748");
+    assert_eq!(again.decision(), "allow", "{}", again.stdout);
+    assert!(
+        !again.command().contains("--pending "),
+        "{}",
+        again.command()
+    );
+    assert_eq!(t.log(), "", "the hook asked again");
 }

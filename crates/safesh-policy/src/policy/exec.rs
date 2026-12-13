@@ -53,7 +53,7 @@ impl Policy {
                     let is_outer = std::mem::take(&mut outer) && argv.first() == Some(&name);
                     let target = match program {
                         Some(p) if is_outer => p.to_string_lossy().into_owned(),
-                        _ => name,
+                        _ => name.clone(),
                     };
                     if is_outer
                         && !is_hard_denied_command(&target)
@@ -64,10 +64,18 @@ impl Policy {
                     }
                     let decision = self.check_run(&target, cwd);
                     if !decision.is_allow() {
-                        problems.push(Problem::Run {
-                            command: target,
-                            decision,
-                        });
+                        // Ask about a bare name by that name when PATH gives this program for it.
+                        // A name grant covers its PATH program (D2) and the pre-check's bare
+                        // name; a grant of the full path covers only the path.
+                        let command = if target != name
+                            && !has_path_sep(&name)
+                            && self.resolves_by_name(&target, cwd)
+                        {
+                            name
+                        } else {
+                            target
+                        };
+                        problems.push(Problem::Run { command, decision });
                     }
                 }
                 Item::Path { path, access } => {

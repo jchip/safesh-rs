@@ -101,6 +101,34 @@ fn cmd_5_path_resolved_program_allowed() {
     assert_ask(&p.check_run(bad.to_str().unwrap(), &f.root));
 }
 
+/// The runtime prompt names what its grant must hold. A bare name PATH resolves to this
+/// program is asked by name, so the grant also covers the pre-check of that name. Anything
+/// else keeps its full path.
+#[test]
+fn exec_asks_by_name_only_for_the_path_program() {
+    let f = fx();
+    let (good, bad, host) = path_host(&f, "tool");
+    let c = with_run(cfg(&f.root.join("project")), &[]);
+    let p = policy(&c, &f.root, &host);
+    let asked = |argv: &[&str], program: &Path| match p
+        .check_exec(&s(argv), Some(program), &f.root)
+        .as_slice()
+    {
+        [safesh_policy::policy::Problem::Run { command, .. }] => command.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(asked(&["tool"], &good), "tool");
+    assert_eq!(asked(&["tool"], &bad), bad.to_string_lossy());
+    let written = good.to_string_lossy().into_owned();
+    assert_eq!(asked(&[&written], &good), written);
+    let rel = if cfg!(windows) {
+        "bin/tool.exe"
+    } else {
+        "bin/tool"
+    };
+    assert_eq!(asked(&[rel], &good), written);
+}
+
 #[test]
 fn cmd_6_verbatim_path_in_run_set() {
     let (_f, p) = run_policy(&["/usr/local/bin/custom-tool"]);
