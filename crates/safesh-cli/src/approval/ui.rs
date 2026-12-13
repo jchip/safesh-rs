@@ -40,7 +40,8 @@ pub fn run(id: &str, state_dir: &Path, deadline_ms: u64, parent_pid: Option<u32>
     for l in screen(&pf.prompt) {
         let _ = write!(out, "{l}\r\n");
     }
-    let mut picker = Picker::new(req.choices().len());
+    let numbers: Vec<u8> = req.choices().iter().map(|c| c.number()).collect();
+    let mut picker = Picker::new(&numbers);
     draw(&mut out, req, picker.sel, false);
     let stdin = std::io::stdin().lock();
     #[cfg(unix)]
@@ -146,7 +147,7 @@ fn screen(prompt: &Prompt) -> Vec<String> {
 
 /// The placeholder row, then one row per choice. Row `sel` is marked.
 fn choice_rows(req: &Request, sel: usize) -> Vec<String> {
-    let n = req.choices().len();
+    let n = req.choices().last().map_or(0, |c| c.number());
     let mut rows = vec![format!("Pick a selection (up/down or 1-{n}, then Enter)")];
     rows.extend(numbered_labels(req));
     rows.iter()
@@ -222,15 +223,20 @@ enum Step {
     Ignore,
 }
 
-/// Row 0 is the placeholder. Rows 1..=n are the choices.
+/// Row 0 is the placeholder. Rows 1..=n are the choices; `numbers[i]` is row `i + 1`'s number.
 struct Picker {
+    numbers: Vec<u8>,
     n: usize,
     sel: usize,
 }
 
 impl Picker {
-    fn new(n: usize) -> Self {
-        Self { n, sel: 0 }
+    fn new(numbers: &[u8]) -> Self {
+        Self {
+            numbers: numbers.to_vec(),
+            n: numbers.len(),
+            sel: 0,
+        }
     }
 
     fn key(&mut self, k: Key) -> Step {
@@ -239,7 +245,11 @@ impl Picker {
             Key::Up => self.sel = self.sel.saturating_sub(1),
             Key::Down => self.sel = (self.sel + 1).min(self.n),
             Key::Enter if self.sel > 0 => return Step::Pick(self.sel - 1),
-            Key::Digit(d) if (1..=self.n).contains(&usize::from(d)) => self.sel = usize::from(d),
+            Key::Digit(d) => {
+                if let Some(i) = self.numbers.iter().position(|&x| x == d) {
+                    self.sel = i + 1;
+                }
+            }
             Key::Cancel => return Step::Cancel,
             _ => {}
         }
@@ -401,7 +411,7 @@ mod tests {
 
     #[test]
     fn enter_on_placeholder_does_nothing() {
-        let mut p = Picker::new(4);
+        let mut p = Picker::new(&PATH);
         assert_eq!(p.key(Key::Enter), Step::Ignore);
         assert_eq!(p.key(Key::Up), Step::Ignore);
         assert_eq!(p.key(Key::Down), Step::Redraw);
@@ -411,7 +421,7 @@ mod tests {
 
     #[test]
     fn arrows_then_enter_pick() {
-        let mut p = Picker::new(4);
+        let mut p = Picker::new(&PATH);
         for _ in 0..6 {
             p.key(Key::Down);
         }
@@ -421,15 +431,30 @@ mod tests {
         assert_eq!(p.key(Key::Enter), Step::Pick(2));
     }
 
+    /// Path prompt numbers: 4 (all projects) is not offered, so Deny keeps 5.
+    const PATH: [u8; 4] = [1, 2, 3, 5];
+
     #[test]
     fn digits_move_then_enter_picks() {
-        let mut p = Picker::new(4);
-        assert_eq!(p.key(Key::Digit(4)), Step::Redraw);
-        assert_eq!(p.key(Key::Digit(4)), Step::Ignore);
+        let mut p = Picker::new(&PATH);
+        assert_eq!(p.key(Key::Digit(5)), Step::Redraw);
         assert_eq!(p.key(Key::Digit(5)), Step::Ignore);
+        assert_eq!(p.key(Key::Digit(6)), Step::Ignore);
+        assert_eq!(p.key(Key::Enter), Step::Pick(3));
         assert_eq!(p.key(Key::Digit(1)), Step::Redraw);
         assert_eq!(p.key(Key::Enter), Step::Pick(0));
         assert_eq!(p.key(Key::Cancel), Step::Cancel);
+    }
+
+    /// 4 picks nothing in a path prompt: a habit of 4 for all projects can't become Deny.
+    #[test]
+    fn digit_of_a_choice_not_offered_moves_nothing() {
+        let mut p = Picker::new(&PATH);
+        assert_eq!(p.key(Key::Digit(4)), Step::Ignore);
+        assert_eq!(p.key(Key::Enter), Step::Ignore);
+        let mut c = Picker::new(&[1, 2, 3, 4, 5]);
+        c.key(Key::Digit(4));
+        assert_eq!(c.key(Key::Enter), Step::Pick(3));
     }
 
     #[cfg(unix)]

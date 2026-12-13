@@ -260,7 +260,7 @@ fn ask_user(ctx: &Context, ask: &Ask, budget: Duration) -> Option<Choice> {
     drop(signals);
     trace::event(
         "approval.end",
-        json!({ "pending": ask.pending_id, "choice": choice.map(Choice::label) }),
+        approval::end_fields(&ask.pending_id, &ask.request, choice),
     );
     trace::step("deciding");
     choice

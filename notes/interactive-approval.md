@@ -51,8 +51,8 @@ When the pre-check finds problems, the hook writes the pending file as today, th
 | User answer | Hook result |
 |---|---|
 | 1 once | rewrite to `safesh run`, with a once-grant for this run (4.3) |
-| 2 project, 3 session, 5 global | save the grant as `retry` does, then rewrite to `safesh run` |
-| 4 deny | deny with "denied by the user", and no retry menu |
+| 2 session, 3 project, 4 global | save the grant as `retry` does, then rewrite to `safesh run` |
+| 5 deny | deny with "denied by the user", and no retry menu |
 | timeout, no channel, channel error | deny with today's retry menu |
 
 The agent never sees the menu when a channel answers. It just sees the command run, or a plain denial.

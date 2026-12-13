@@ -68,7 +68,7 @@ enum Cmd {
     Retry {
         #[arg(long)]
         id: String,
-        /// 1 once, 2 always (this project), 3 this session, 4 always (all projects), 5 deny.
+        /// 1 once, 2 this session, 3 always (this project), 4 always (all projects), 5 deny.
         #[arg(long)]
         choice: String,
     },
@@ -76,7 +76,7 @@ enum Cmd {
     RetryPath {
         #[arg(long)]
         id: String,
-        /// `r`, `w` or `rw`, then 1 once, 2 session, 3 always, optional `d` for the directory; or `4`/`deny`.
+        /// `r`, `w` or `rw`, then 1 once, 2 session, 3 always, optional `d` for the directory; or `5`/`deny`.
         #[arg(long)]
         choice: String,
     },

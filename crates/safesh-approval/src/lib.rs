@@ -62,14 +62,15 @@ pub enum Choice {
 }
 
 impl Request {
-    /// Choices offered, in display order. Paths have no global scope, like `retry-path`.
+    /// Choices offered, in display order: least to most permissive, then Deny. Paths have no
+    /// global scope, like `retry-path`.
     #[must_use]
     pub fn choices(&self) -> &'static [Choice] {
         match self {
             Self::Command { .. } => &[
                 Choice::Once,
-                Choice::Project,
                 Choice::Session,
+                Choice::Project,
                 Choice::Global,
                 Choice::Deny,
             ],
@@ -95,6 +96,19 @@ impl Request {
 }
 
 impl Choice {
+    /// The choice's number, the same in every prompt and every channel. A prompt that doesn't
+    /// offer a choice skips its number, so 4 never means Deny.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Once => 1,
+            Self::Session => 2,
+            Self::Project => 3,
+            Self::Global => 4,
+            Self::Deny => 5,
+        }
+    }
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -112,9 +126,17 @@ impl Choice {
 pub fn numbered_labels(req: &Request) -> Vec<String> {
     req.choices()
         .iter()
-        .enumerate()
-        .map(|(i, c)| format!("{}. {}", i + 1, c.label()))
+        .map(|c| format!("{}. {}", c.number(), c.label()))
         .collect()
+}
+
+/// The offered choice with number `n`, as a user types it.
+#[must_use]
+pub fn choice_for_number(req: &Request, n: usize) -> Option<Choice> {
+    req.choices()
+        .iter()
+        .copied()
+        .find(|c| usize::from(c.number()) == n)
 }
 
 /// Maps a picked label (as a channel returns it) back to a choice.
@@ -234,5 +256,58 @@ mod tests {
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
         assert_ne!(fallback_nonce_bytes(), fallback_nonce_bytes());
+    }
+
+    fn path() -> Request {
+        Request::Path {
+            path: "/x".into(),
+            op: PathOperation::Write,
+            command: None,
+        }
+    }
+
+    /// Least to most permissive, then Deny, and each number means one choice in every prompt.
+    #[test]
+    fn choices_are_ordered_and_numbered_the_same_everywhere() {
+        let command = Request::Command {
+            commands: vec!["make".into()],
+            command: None,
+        };
+        assert_eq!(
+            numbered_labels(&command),
+            [
+                "1. Allow once",
+                "2. Allow for session",
+                "3. Always allow (this project)",
+                "4. Always allow (all projects)",
+                "5. Deny",
+            ]
+        );
+        assert_eq!(
+            numbered_labels(&path()),
+            [
+                "1. Allow once",
+                "2. Allow for session",
+                "3. Always allow (this project)",
+                "5. Deny",
+            ]
+        );
+        let tool = Request::Tool {
+            tool: "Bash".into(),
+            detail: "ls".into(),
+            remember: true,
+        };
+        assert_eq!(
+            numbered_labels(&tool),
+            ["1. Allow once", "2. Allow for session", "5. Deny"]
+        );
+    }
+
+    #[test]
+    fn a_number_not_offered_picks_nothing() {
+        assert_eq!(choice_for_number(&path(), 4), None);
+        assert_eq!(choice_for_number(&path(), 5), Some(Choice::Deny));
+        assert_eq!(choice_for_number(&path(), 0), None);
+        assert_eq!(choice_for_number(&path(), 6), None);
     }
 }

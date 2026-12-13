@@ -13,7 +13,9 @@
 
 use std::path::PathBuf;
 
-use safesh_hooks::{Agent, HookInput, Outcome, blocked_message, format_output, parse_input};
+use safesh_hooks::{
+    Agent, HookInput, Outcome, blocked_message, format_output, parse_input, path_blocked_message,
+};
 use serde_json::Value;
 
 fn golden(name: &str) -> PathBuf {
@@ -154,4 +156,12 @@ fn parsed_fields() {
     assert_eq!(y.turn_id.as_deref(), Some("3"));
     assert_eq!(y.tool_name, "run_command");
     assert_eq!(y.cwd, Some("/work".into()));
+}
+
+/// The path menu numbers Deny 5, as every prompt does. 4 (all projects) is not offered.
+#[test]
+fn path_menu_denies_with_5() {
+    let m = path_blocked_message("/a/b.txt", true, false, "p1");
+    assert!(m.contains("\n5. Deny\n"), "{m}");
+    assert!(!m.contains("4."), "{m}");
 }

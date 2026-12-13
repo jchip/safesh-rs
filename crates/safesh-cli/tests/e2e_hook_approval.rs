@@ -184,7 +184,7 @@ fn once_runs_then_is_used_up() {
 
 #[test]
 fn project_answer_saves_to_project_config() {
-    let t = T::new("2\n");
+    let t = T::new("3\n");
     let h = t.hook(TOOL);
     assert!(
         h.command().contains("--pending "),
@@ -199,7 +199,7 @@ fn project_answer_saves_to_project_config() {
 
 #[test]
 fn session_answer_saves_session_grant() {
-    let t = T::new("3\n");
+    let t = T::new("2\n");
     let h = t.hook(TOOL);
     assert!(
         h.command().contains("--pending "),
@@ -401,7 +401,7 @@ fn runtime_once_goes_on_without_a_rerun() {
 
 #[test]
 fn runtime_project_answer_saves_to_project_config() {
-    let t = T::new("2\n");
+    let t = T::new("3\n");
     let r = t.run(HIDDEN_TOOL);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stdout.contains("after"), "{}", r.stdout);
@@ -506,18 +506,18 @@ fn runtime_nested_global_answer_saves_and_next_run_is_allowed() {
 
 #[test]
 fn runtime_nested_project_answer_saves_and_next_run_is_allowed() {
-    let t = T::new("2\n");
+    let t = T::new("3\n");
     let tool = nested_outside_tool(&t);
     let r = t.run(NESTED_RUN);
     let cfg = t.e.read_proj(".config/safesh/config.local.json");
     assert_saved_and_next_run_allowed(&t, &r, &cfg, &tool);
 }
 
-/// The pre-check path of SSH-747: after answer 4 or 2, the hook allows the same command again
+/// The pre-check path of SSH-747: after answer 4 or 3, the hook allows the same command again
 /// without asking.
 #[test]
 fn hook_global_and_project_answers_allow_the_next_identical_command() {
-    for answer in ["4\n", "2\n"] {
+    for answer in ["4\n", "3\n"] {
         let t = T::new(answer);
         let tool = nested_outside_tool(&t);
         let h = t.hook(&tool);
@@ -549,7 +549,7 @@ fn runtime_session_answer_for_path_name_covers_the_hook() {
     let e = Env::new();
     let bin = e.outside.join("bin");
     let e = e.with_path_prefix(bin.clone());
-    let t = T::with_env("3\n", e);
+    let t = T::with_env("2\n", e);
     fs::create_dir(&bin).unwrap();
     let tool = bin.join("tool748");
     fs::write(&tool, "#!/bin/sh\necho ran-tool748\n").unwrap();
@@ -570,4 +570,33 @@ fn runtime_session_answer_for_path_name_covers_the_hook() {
         again.command()
     );
     assert_eq!(t.log(), "", "the hook asked again");
+}
+
+/// `approval.end` names the prompt kind, the numbers offered and the number picked, so a trace
+/// settles what the user picked.
+#[test]
+fn approval_end_logs_request_offered_and_number() {
+    let t = T::new("4\n");
+    let h = t.hook(TOOL);
+    assert!(h.command().contains("--pending "), "{}", h.stdout);
+    let log = t.e.state.join("log");
+    let ends: Vec<serde_json::Value> = fs::read_dir(&log)
+        .unwrap()
+        .flatten()
+        .flat_map(|f| {
+            fs::read_to_string(f.path())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<serde_json::Value>>()
+        })
+        .filter(|v| v["ev"] == "approval.end")
+        .collect();
+    let [end] = ends.as_slice() else {
+        panic!("{ends:?}")
+    };
+    assert_eq!(end["request"], "command", "{end}");
+    assert_eq!(end["offered"], serde_json::json!([1, 2, 3, 4, 5]), "{end}");
+    assert_eq!(end["number"], 4, "{end}");
+    assert_eq!(end["choice"], "Always allow (all projects)", "{end}");
 }

@@ -34,7 +34,7 @@ fn retry_deny_runs_nothing() {
 fn retry_always_persists_and_next_hook_allows() {
     let e = Env::new();
     let h = e.hook("foobarbaz --version; echo after");
-    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=2"]);
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=3"]);
     let cfg = e.proj.join(".config/safesh/config.local.json");
     let text = std::fs::read_to_string(&cfg).unwrap_or_else(|_| panic!("no config: {}", r.stderr));
     assert!(text.contains("foobarbaz"), "{text}");
@@ -46,7 +46,7 @@ fn retry_always_persists_and_next_hook_allows() {
 fn retry_session_scope_applies_to_same_session_only() {
     let e = Env::new();
     let h = e.hook("foobarbaz");
-    e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=3"]);
+    e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=2"]);
     assert_eq!(e.hook("foobarbaz").decision(), "allow");
     assert_ne!(e.hook_as("claude", "foobarbaz", "s2").decision(), "allow");
 }
@@ -127,7 +127,7 @@ fn retry_path_deny_leaves_nothing() {
     let r = e.run_safesh(&[
         "retry-path",
         &format!("--id={}", h.pending_id()),
-        "--choice=4",
+        "--choice=5",
     ]);
     assert_eq!(r.code, 0);
     assert!(r.stderr.contains("denied"), "{}", r.stderr);
@@ -200,7 +200,7 @@ fn retry_project_from_worktree_persists_to_project_and_applies_across_worktrees(
 
     let h = hook_in(&e, &wt1, "foobarbaz --version", "s1");
     assert_ne!(h.decision(), "allow", "{}", h.stdout);
-    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=2"]);
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=3"]);
     let cfg = std::fs::read_to_string(e.proj.join(".config/safesh/config.local.json"))
         .unwrap_or_else(|err| panic!("missing project config.local.json ({err}): {}", r.stderr));
     assert!(cfg.contains("foobarbaz"), "{cfg}");

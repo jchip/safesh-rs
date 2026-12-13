@@ -201,7 +201,7 @@ impl PathApprovalOutcome {
     }
 }
 
-/// Choices offered for command approvals (1..5).
+/// Choices offered for command approvals (1..5), numbered as `Choice::number`.
 pub fn command_choices() -> Vec<ApprovalChoice> {
     vec![
         ApprovalChoice {
@@ -212,15 +212,15 @@ pub fn command_choices() -> Vec<ApprovalChoice> {
             access_modes: None,
         },
         ApprovalChoice {
-            id: "allow_project".into(),
-            label: "Always allow (this project)".into(),
+            id: "allow_session".into(),
+            label: "Allow for session".into(),
             hotkey: "2".into(),
             requires_access_mode: None,
             access_modes: None,
         },
         ApprovalChoice {
-            id: "allow_session".into(),
-            label: "Allow for session".into(),
+            id: "allow_project".into(),
+            label: "Always allow (this project)".into(),
             hotkey: "3".into(),
             requires_access_mode: None,
             access_modes: None,
@@ -242,7 +242,8 @@ pub fn command_choices() -> Vec<ApprovalChoice> {
     ]
 }
 
-/// Choices offered for path approvals (1..4 with access modes on allow).
+/// Choices offered for path approvals: 1..3 with access modes on allow, and 5 to deny. 4 (all
+/// projects) is not offered for paths, and its number is not reused.
 pub fn path_choices(access_needed: &str) -> Vec<ApprovalChoice> {
     // Only offer modes that satisfy the request: read-only cannot answer a write request.
     let modes = || -> Option<Vec<String>> {
@@ -277,7 +278,7 @@ pub fn path_choices(access_needed: &str) -> Vec<ApprovalChoice> {
         ApprovalChoice {
             id: "deny".into(),
             label: "Deny".into(),
-            hotkey: "4".into(),
+            hotkey: "5".into(),
             requires_access_mode: Some(false),
             access_modes: None,
         },
@@ -669,8 +670,8 @@ pub fn send_command_request(
     let decision = val.get("decision").and_then(|d| d.as_str())?;
     match decision {
         "allow_once" | "1" => Some(ApprovalOutcome::AllowOnce),
-        "allow_session" | "3" => Some(ApprovalOutcome::AllowSession),
-        "allow_project" | "2" => Some(ApprovalOutcome::AllowProject),
+        "allow_session" | "2" => Some(ApprovalOutcome::AllowSession),
+        "allow_project" | "3" => Some(ApprovalOutcome::AllowProject),
         "allow_global" | "4" => Some(ApprovalOutcome::AllowGlobal),
         "deny" | "5" => Some(ApprovalOutcome::Deny),
         _ => None,
@@ -741,7 +742,7 @@ pub fn send_path_request(
         "allow_once" | "1" => Some(PathApprovalOutcome::AllowOnce { access }),
         "allow_session" | "2" => Some(PathApprovalOutcome::AllowSession { access }),
         "allow_project" | "3" => Some(PathApprovalOutcome::AllowProject { access }),
-        "deny" | "4" => Some(PathApprovalOutcome::Deny),
+        "deny" | "5" => Some(PathApprovalOutcome::Deny),
         _ => None,
     }
 }
@@ -1349,9 +1350,9 @@ mod tests {
             assert_eq!(choices.len(), 5);
             assert_eq!(choices[0]["id"], "allow_once");
             assert_eq!(choices[0]["hotkey"], "1");
-            assert_eq!(choices[1]["id"], "allow_project");
+            assert_eq!(choices[1]["id"], "allow_session");
             assert_eq!(choices[1]["hotkey"], "2");
-            assert_eq!(choices[2]["id"], "allow_session");
+            assert_eq!(choices[2]["id"], "allow_project");
             assert_eq!(choices[2]["hotkey"], "3");
             assert_eq!(choices[3]["id"], "allow_global");
             assert_eq!(choices[3]["hotkey"], "4");
@@ -1397,7 +1398,7 @@ mod tests {
             assert_eq!(choices[2]["hotkey"], "3");
             assert_eq!(choices[2]["requiresAccessMode"], true);
             assert_eq!(choices[3]["id"], "deny");
-            assert_eq!(choices[3]["hotkey"], "4");
+            assert_eq!(choices[3]["hotkey"], "5");
             assert_eq!(choices[3]["requiresAccessMode"], false);
         }
     }
@@ -1623,6 +1624,38 @@ mod tests {
             .insert("TOA_GATEWAY_URL".into(), format!("http://{}", server.addr));
         env.vars.insert("TOA_HOOK_TOKEN".into(), "tok".into());
         env
+    }
+
+    /// A numeric answer means the same choice as that number everywhere else. In a path
+    /// prompt 5 is Deny, and 4 (all projects, not offered) is no answer at all.
+    #[test]
+    fn numeric_answers_follow_choice_numbers() {
+        let ask = |prompt: &Prompt, n: &str| {
+            let body = format!(r#"{{"decision":"{n}"}}"#);
+            let server = MockServer::start(200, Box::leak(body.into_boxed_str()));
+            ToaChannel.ask(
+                &toa_env(&server),
+                prompt,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
+        };
+        let command = Prompt {
+            id: "num-1".into(),
+            cwd: "/app".into(),
+            request: Request::Command {
+                commands: vec!["make".into()],
+                command: None,
+            },
+            tmux: None,
+            session: None,
+        };
+        for c in command.request.choices() {
+            assert_eq!(ask(&command, &c.number().to_string()), Some(*c), "{c:?}");
+        }
+        let path = path_prompt(PathOperation::Write);
+        assert_eq!(ask(&path, "5"), Some(Choice::Deny));
+        assert_eq!(ask(&path, "4"), None);
     }
 
     /// The hook grants the requested operation for any allow, so an answer that does not

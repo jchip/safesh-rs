@@ -121,9 +121,11 @@ fn ui_dir(t: &T) -> PathBuf {
 #[test]
 fn tmux_command_round_trip() {
     let t = T::new("2\n");
-    assert_eq!(out(&mut t.tmux("c1", &[])), "Project");
+    assert_eq!(out(&mut t.tmux("c1", &[])), "Session");
+    fs::write(&t.input, "3\n").unwrap();
+    assert_eq!(out(&mut t.tmux("c2", &[])), "Project");
     fs::write(&t.input, "4\n").unwrap();
-    assert_eq!(out(&mut t.tmux("c2", &[])), "Global");
+    assert_eq!(out(&mut t.tmux("c3", &[])), "Global");
 }
 
 #[test]
@@ -132,11 +134,15 @@ fn tmux_path_round_trip() {
     let mut c = t.cmd("p1", &["--channels", "tmux", "--path", "/x/y"]);
     c.env("TMUX", "/fake,1,0").env("TMUX_PANE", "%1");
     assert_eq!(out(&mut c), "Session");
-    // Paths offer only 4 choices, so 5 is invalid and EOF follows.
-    fs::write(&t.input, "5\n").unwrap();
+    // Paths have no "all projects", so 4 picks nothing and EOF follows. Deny keeps 5.
+    fs::write(&t.input, "4\n").unwrap();
     let mut c = t.cmd("p2", &["--channels", "tmux", "--path", "/x/y", "--write"]);
     c.env("TMUX", "/fake,1,0").env("TMUX_PANE", "%1");
     assert_eq!(out(&mut c), "none");
+    fs::write(&t.input, "5\n").unwrap();
+    let mut c = t.cmd("p3", &["--channels", "tmux", "--path", "/x/y", "--write"]);
+    c.env("TMUX", "/fake,1,0").env("TMUX_PANE", "%1");
+    assert_eq!(out(&mut c), "Deny");
 }
 
 #[test]

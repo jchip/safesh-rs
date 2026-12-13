@@ -32,7 +32,7 @@ use iced::{
     time, window,
 };
 use safesh_approval::dash::{self, PromptFile};
-use safesh_approval::{Choice, Request};
+use safesh_approval::{Choice, Request, choice_for_number};
 use safesh_policy::config::{Config, Sound, get_global_config_json_path};
 use safesh_policy::host::HostEnv;
 use safesh_policy::state::pending::PathOperation;
@@ -384,10 +384,10 @@ impl App {
                     }
                     Key::Named(Named::Escape) => self.queue.back(now),
                     Key::Character(c) if self.keys => {
-                        let choice = self.queue.open().and_then(|p| {
-                            let n: usize = c.parse().ok()?;
-                            p.prompt.request.choices().get(n.checked_sub(1)?).copied()
-                        });
+                        let choice = self
+                            .queue
+                            .open()
+                            .and_then(|p| key_choice(&p.prompt.request, c));
                         if let Some(choice) = choice {
                             self.answer(choice, now);
                         }
@@ -736,8 +736,7 @@ impl App {
         let choices = column(
             req.choices()
                 .iter()
-                .enumerate()
-                .map(|(i, c)| choice_button(*c, i + 1, armed)),
+                .map(|c| choice_button(*c, usize::from(c.number()), armed)),
         )
         .spacing(8)
         .max_width(380);
@@ -756,17 +755,17 @@ impl App {
             text(if self.keys && self.queue.is_reviewing() {
                 format!(
                     "Keys 1-{} answer · Esc goes back · {copy} copies selected text",
-                    req.choices().len()
+                    last_number(req)
                 )
             } else if self.keys {
                 format!(
                     "Keys 1-{} answer · ↑ ↓ move between prompts · {copy} copies selected text",
-                    req.choices().len()
+                    last_number(req)
                 )
             } else {
                 format!(
                     "Click in the window to answer with keys 1-{}",
-                    req.choices().len()
+                    last_number(req)
                 )
             })
             .size(12)
@@ -1158,6 +1157,16 @@ fn item_style(theme: &Theme, status: button::Status, selected: bool) -> button::
     }
 }
 
+/// The choice a typed key answers: the one with that number, if the prompt offers it.
+fn key_choice(req: &Request, key: &str) -> Option<Choice> {
+    choice_for_number(req, key.parse().ok()?)
+}
+
+/// The highest key a prompt answers to: its last choice's number.
+fn last_number(req: &Request) -> u8 {
+    req.choices().last().map_or(0, |c| c.number())
+}
+
 fn choice_button<'a>(c: Choice, n: usize, armed: bool) -> Element<'a, Message> {
     let key = container(text(n.to_string()).size(11).font(BOLD))
         .padding([1, 7])
@@ -1298,5 +1307,23 @@ fn ago(ms: u64) -> String {
         0..60 => format!("{s}s ago"),
         60..3600 => format!("{}m ago", s / 60),
         _ => format!("{}h ago", s / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path prompt has no 4, so the key 4 answers nothing and Deny stays on 5.
+    #[test]
+    fn keys_answer_by_choice_number() {
+        let path = Request::Path {
+            path: "/x".into(),
+            op: PathOperation::Write,
+            command: None,
+        };
+        assert_eq!(key_choice(&path, "4"), None);
+        assert_eq!(key_choice(&path, "5"), Some(Choice::Deny));
+        assert_eq!(key_choice(&path, "x"), None);
     }
 }

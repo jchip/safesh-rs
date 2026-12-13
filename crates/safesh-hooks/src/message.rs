@@ -18,8 +18,8 @@ pub fn blocked_message(commands: &[String], pending_id: &str) -> String {
 {notes}
 WAIT for user choice (1-5):
 1. Allow once
-2. Always allow (this project)
-3. Allow for session
+2. Allow for session
+3. Always allow (this project)
 4. Always allow (all projects)
 5. Deny
 
@@ -46,7 +46,7 @@ Entire directory {dir} (add 'd'):
   2. Allow for session (r2d, w2d, rw2d)
   3. Always allow (r3d, w3d, rw3d)
 
-4. Deny
+5. Deny
 
 AFTER USER RESPONDS: safesh retry-path --id={pending_id} --choice=<user's choice>"
     )

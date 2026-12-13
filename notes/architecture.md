@@ -176,10 +176,10 @@ Planned modules in `safesh-policy`:
 
 | File | Path | Written by |
 |---|---|---|
-| Global config | `$XDG_CONFIG_HOME/safesh/config.json` | user, retry choice 5 |
+| Global config | `$XDG_CONFIG_HOME/safesh/config.json` | user, retry choice 4 |
 | Project config | `<project>/.config/safesh/config.json` | user |
-| Local config | `<project>/.config/safesh/config.local.json` | user, retry choice 2 |
-| Session grants | `<project>/.temp/safesh/session-<id>.json` | retry choice 3 |
+| Local config | `<project>/.config/safesh/config.local.json` | user, retry choice 3 |
+| Session grants | `<project>/.temp/safesh/session-<id>.json` | retry choice 2 |
 | Pending | `<state>/pending/pending-<id>.json`, `pending-path-<id>.json` | hook and run on deny; 5-minute TTL; pruned after 1 day |
 | Script cache | `<state>/scripts/script-<id>.sh`, id = 16 hex of sha256 | hook, on allow and on deny (retry reruns it); pruned after 7 days |
 | Event log | `<state>/log/<date>.jsonl` | hook, run, retry, shell; 7-day retention |

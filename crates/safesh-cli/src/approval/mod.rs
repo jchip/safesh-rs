@@ -205,6 +205,24 @@ pub struct Timing {
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
 
+/// Fields of the `approval.end` trace event: the prompt's kind, the numbers it offered, and
+/// the picked choice with its number, so a trace shows exactly what the user picked.
+pub fn end_fields(pending: &str, request: &Request, choice: Option<Choice>) -> serde_json::Value {
+    let kind = match request {
+        Request::Command { .. } => "command",
+        Request::Path { .. } => "path",
+        Request::Tool { .. } => "tool",
+    };
+    let offered: Vec<u8> = request.choices().iter().map(|c| c.number()).collect();
+    serde_json::json!({
+        "pending": pending,
+        "request": kind,
+        "offered": offered,
+        "choice": choice.map(Choice::label),
+        "number": choice.map(Choice::number),
+    })
+}
+
 /// Shows the prompt on every available channel in `order` at once. The first answer wins, and
 /// the other channels close the prompt. `sound` plays when the prompt first shows, then every
 /// 5 seconds for up to 30 seconds, until the call returns. Setting `stop` ends the call with no

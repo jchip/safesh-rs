@@ -109,8 +109,8 @@ pub fn retry(id: &str, choice: &str) -> u8 {
     };
     let scope = match choice {
         "1" => Scope::Once,
-        "2" => Scope::Project,
-        "3" => Scope::Session,
+        "2" => Scope::Session,
+        "3" => Scope::Project,
         "4" => Scope::Global,
         "5" => {
             eprintln!("[safesh] Command denied by user.");
@@ -197,13 +197,13 @@ fn retry_path_with(host: HostEnv, id: &str, choice: &str) -> u8 {
             "no pending path approval {id}; it may have expired"
         ));
     };
-    if choice == "4" || choice == "deny" {
+    if choice == "5" || choice == "deny" {
         eprintln!("[safesh] Path access denied by user.");
         delete_pending(&host, id, PendingKind::Path);
         return 0;
     }
     let Some(c) = parse_path_choice(choice) else {
-        return fail("--choice must look like r1, w2, rw3, w2d, or 4 to deny");
+        return fail("--choice must look like r1, w2, rw3, w2d, or 5 to deny");
     };
     let path = PathBuf::from(&p.path);
     let target = if c.dir {

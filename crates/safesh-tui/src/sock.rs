@@ -180,7 +180,7 @@ mod tests {
         let mut m = crate::model::Model::new(now);
         m.set(vec![a.file.clone()], dash::now_ms(), now);
         let later = now + crate::model::ARM_DELAY;
-        let (p, choice) = m.choice(3, later).unwrap();
+        let (p, choice) = m.choice(2, later).unwrap();
         let id = p.prompt.id.clone();
         assert!(a.reply.send(choice));
         m.answered(&id, choice, later);

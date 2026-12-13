@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use safesh_approval::Choice;
 use safesh_approval::dash::PromptFile;
+use safesh_approval::{Choice, choice_for_number};
 
 /// Digits are ignored for this long after the selected prompt changes, so a key meant for
 /// something else can't answer it.
@@ -105,7 +105,7 @@ impl Model {
             return None;
         }
         let p = self.selected()?;
-        let c = *p.prompt.request.choices().get(n.checked_sub(1)?)?;
+        let c = choice_for_number(&p.prompt.request, n)?;
         Some((p, c))
     }
 
@@ -199,6 +199,24 @@ mod tests {
         m.step(1, t);
         m.set(vec![pf("a", 1), pf("b", 2), pf("c", 3), pf("d", 4)], 0, t);
         assert_eq!(sel(&m), Some("b"));
+    }
+
+    /// A digit picks the choice with that number. A path prompt has no 4, so 4 picks nothing
+    /// and Deny stays on 5.
+    #[test]
+    fn digits_pick_by_choice_number() {
+        let t = Instant::now();
+        let mut m = Model::new(t);
+        let mut p = pf("a", 1);
+        p.prompt.request = Request::Path {
+            path: "/x".into(),
+            op: safesh_policy::state::pending::PathOperation::Write,
+            command: None,
+        };
+        m.set(vec![p], 0, t);
+        let later = t + ARM_DELAY;
+        assert!(m.choice(4, later).is_none());
+        assert_eq!(m.choice(5, later).map(|(_, c)| c), Some(Choice::Deny));
     }
 
     #[test]
