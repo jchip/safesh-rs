@@ -6,7 +6,7 @@
 //! is open and any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
-//! can't answer. With auto drive on, every prompt is allowed once as it arrives.
+//! can't answer. With auto drive on, every prompt is allowed once after a short countdown.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -17,6 +17,7 @@ mod queue;
 )]
 mod sock;
 
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,8 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::widget::text::Wrapping;
 use iced::widget::text_editor::{self, Binding};
 use iced::widget::{
-    button, column, container, mouse_area, pane_grid, row, rule, scrollable, space, text,
-    text_editor as editor,
+    button, column, container, mouse_area, pane_grid, progress_bar, row, rule, scrollable, space,
+    text, text_editor as editor,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Font, Padding, Size, Subscription, Task, Theme, font,
@@ -44,6 +45,8 @@ const CHIME_EVERY: Duration = Duration::from_secs(5);
 const CHIME_FOR: Duration = Duration::from_secs(30);
 /// How long the floating toast stays on screen after a new prompt arrives.
 const TOAST_FOR: Duration = Duration::from_secs(6);
+/// How long auto drive counts down before it allows a prompt, so the user can step in.
+const AUTO_WAIT: Duration = Duration::from_secs(10);
 /// The list's share of the window width at start. Drag the divider to change it.
 const LIST_RATIO: f32 = 0.34;
 /// Under this many seconds left, the expiry badge turns to the warning colour.
@@ -223,8 +226,10 @@ struct App {
     body_for: String,
     /// Prompts that came over the socket, each with its way back to the hook.
     sock: Vec<sock::Arrival>,
-    /// Auto drive: allow every prompt once, without asking. Never saved, so it starts off.
+    /// Auto drive: allow every prompt once after `AUTO_WAIT`. Never saved, so it starts off.
     auto: bool,
+    /// When auto drive allows each waiting prompt, by prompt id. Empty while it is off.
+    auto_due: HashMap<String, Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +281,7 @@ impl App {
             body_for: String::new(),
             sock: Vec::new(),
             auto: false,
+            auto_due: HashMap::new(),
         };
         (app, window::latest().map(Message::Window))
     }
@@ -335,6 +341,7 @@ impl App {
             Message::ToggleAuto => {
                 self.acknowledge();
                 self.auto = !self.auto;
+                self.auto_due.clear();
                 return self.tick(now);
             }
             Message::Sock(sock::Event::Arrived(a)) => {
@@ -430,13 +437,18 @@ impl App {
         items.extend(self.sock.iter().map(|s| s.file.clone()));
         items.sort_by(|a, b| (a.arrived_ms, &a.prompt.id).cmp(&(b.arrived_ms, &b.prompt.id)));
         if self.auto {
-            // One that can't be answered stays in the queue, like any other prompt.
+            self.auto_due
+                .retain(|id, _| items.iter().any(|p| p.prompt.id == *id));
             items.retain(|p| {
-                let sent = self.send(p, Choice::Once);
-                if sent {
-                    self.queue.auto_answered(p.clone(), now);
+                let due = *self
+                    .auto_due
+                    .entry(p.prompt.id.clone())
+                    .or_insert(now + AUTO_WAIT);
+                if now < due || !self.send(p, Choice::Once) {
+                    return true;
                 }
-                !sent
+                self.queue.auto_answered(p.clone(), now);
+                false
             });
         }
         let newest = items
@@ -456,7 +468,10 @@ impl App {
             self.acknowledge();
         }
         let mut task = Task::none();
-        if arrived {
+        if arrived && self.auto {
+            // The toast counts down until the last prompt is due. No chime or focus.
+            self.toast_until = self.auto_due.values().max().copied();
+        } else if arrived {
             self.chime = Some(Chime {
                 next: now,
                 until: now + CHIME_FOR,
@@ -493,6 +508,15 @@ impl App {
             self.toast_until = None;
             platform_hide_toast();
         }
+        if self.toast_until.is_some()
+            && let Some((p, left)) = self.next_auto(now)
+        {
+            platform_show_toast(
+                &format!("Auto drive allows this in {}s", secs(left)),
+                &summary(p),
+                &format!("{} · Click to open", place(p)),
+            );
+        }
         if let Some(c) = &mut self.chime {
             if self.queue.items.is_empty() || now >= c.until {
                 self.chime = None;
@@ -504,6 +528,40 @@ impl App {
             }
         }
         task
+    }
+
+    /// How long until auto drive allows this prompt. `None` while it is off.
+    fn auto_left(&self, p: &PromptFile, now: Instant) -> Option<Duration> {
+        let due = self.auto_due.get(&p.prompt.id)?;
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// The waiting prompt auto drive allows next, and how long until then.
+    fn next_auto(&self, now: Instant) -> Option<(&PromptFile, Duration)> {
+        self.queue
+            .items
+            .iter()
+            .filter_map(|p| Some((p, self.auto_left(p, now)?)))
+            .min_by_key(|(_, left)| *left)
+    }
+
+    /// The line under a waiting prompt in a list: its countdown if it has one, its age, `place`.
+    fn waiting_note<'a>(&self, p: &PromptFile, place: &str) -> Element<'a, Message> {
+        let mut r = row![].spacing(4);
+        if let Some(left) = self.auto_left(p, Instant::now()) {
+            r = r.push(
+                text(format!("Allowed in {}s ·", secs(left)))
+                    .size(11)
+                    .font(BOLD)
+                    .style(text::warning),
+            );
+        }
+        r.push(
+            text(format!("{} · {place}", ago(p.arrived_ms)))
+                .size(11)
+                .style(text::secondary),
+        )
+        .into()
     }
 
     fn answer(&mut self, choice: Choice, now: Instant) {
@@ -568,7 +626,11 @@ impl App {
             self.overview()
         };
         let mut root = column![self.tab_bar(), rule::horizontal(1), body];
-        if let Some(detail) = &self.alert {
+        if let Some((p, left)) = self.next_auto(Instant::now()) {
+            root =
+                root.push(rule::horizontal(1))
+                    .push(auto_banner(p, left, self.queue.items.len()));
+        } else if let Some(detail) = &self.alert {
             root = root
                 .push(rule::horizontal(1))
                 .push(alert_banner(detail, self.queue.items.len()));
@@ -654,11 +716,9 @@ impl App {
                 .iter()
                 .filter(|p| session_key(p) == t.key)
                 .map(|p| {
-                    let sub = text(format!("{} · {}", ago(p.arrived_ms), p.prompt.cwd))
-                        .size(11)
-                        .style(text::secondary);
+                    let sub = self.waiting_note(p, &p.prompt.cwd);
                     let id = &p.prompt.id;
-                    mouse_area(entry(summary(p), sub.into(), selected == Some(id.as_str())))
+                    mouse_area(entry(summary(p), sub, selected == Some(id.as_str())))
                         .on_press(Message::Pick(id.clone()))
                         .on_double_click(Message::Review(id.clone()))
                         .into()
@@ -693,12 +753,9 @@ impl App {
         let open_id = self.queue.open().map(|p| p.prompt.id.as_str());
         let mine = |p: &PromptFile| self.queue.in_tab(p);
         let waiting = self.queue.items.iter().filter(|p| mine(p)).map(|p| {
-            let sub = text(format!("{} · {}", ago(p.arrived_ms), place(p)))
-                .size(11)
-                .style(text::secondary);
             item(
                 summary(p),
-                sub.into(),
+                self.waiting_note(p, place(p)),
                 Some(p.prompt.id.as_str()) == open_id,
                 Message::Pick(p.prompt.id.clone()),
             )
@@ -762,10 +819,10 @@ impl App {
         let req = &p.prompt.request;
         let armed = self.queue.armed(Instant::now());
         let left_s = p.deadline_ms.saturating_sub(dash::now_ms()) / 1000;
-        let tone = if left_s < SOON_S {
-            Tone::Warning
-        } else {
-            Tone::Neutral
+        let (status, tone) = match self.auto_left(p, Instant::now()) {
+            Some(left) => (format!("Allowed in {}s", secs(left)), Tone::Warning),
+            None if left_s < SOON_S => (format!("Expires in {left_s}s"), Tone::Warning),
+            None => (format!("Expires in {left_s}s"), Tone::Neutral),
         };
         let choices = column(
             req.choices()
@@ -780,7 +837,7 @@ impl App {
             "Ctrl+C"
         };
         let mut col = column![
-            header(p, badge(format!("Expires in {left_s}s"), tone)),
+            header(p, badge(status, tone)),
             rule::horizontal(1),
             self.body_box(p),
             fields(p),
@@ -1040,7 +1097,7 @@ fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, 
         .into()
 }
 
-/// The auto drive switch: red while it is on, since nothing is reviewed then.
+/// The auto drive switch: red while it is on, since prompts are allowed without an answer.
 fn auto_button<'a>(on: bool) -> Element<'a, Message> {
     let label = if on {
         "Auto drive: ON"
@@ -1060,6 +1117,52 @@ fn auto_button<'a>(on: bool) -> Element<'a, Message> {
         })
         .on_press(Message::ToggleAuto)
         .into()
+}
+
+/// Bottom-of-window strip that counts down to the next prompt auto drive allows.
+fn auto_banner<'a>(p: &PromptFile, left: Duration, waiting: usize) -> Element<'a, Message> {
+    let mut heading = format!("Auto drive allows this in {}s", secs(left));
+    if waiting > 1 {
+        heading = format!("{heading} ({waiting} waiting)");
+    }
+    container(
+        column![
+            row![
+                text(heading).size(13).font(BOLD),
+                text("·").size(13),
+                container(
+                    text(summary(p))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .wrapping(Wrapping::None),
+                )
+                .clip(true)
+                .width(Fill),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            progress_bar(0.0..=AUTO_WAIT.as_secs_f32(), left.as_secs_f32())
+                .girth(6)
+                .style(progress_bar::danger),
+        ]
+        .spacing(6),
+    )
+    .width(Fill)
+    .padding([8, 14])
+    .style(|t: &Theme| {
+        let pair = t.extended_palette().warning.weak;
+        container::Style {
+            background: Some(pair.color.into()),
+            text_color: Some(pair.text),
+            ..container::Style::default()
+        }
+    })
+    .into()
+}
+
+/// Whole seconds left, rounded up, so a countdown starts at its full length and ends at 1.
+fn secs(left: Duration) -> u128 {
+    left.as_millis().div_ceil(1000)
 }
 
 /// Bottom-of-window visual alert strip shown when a new prompt arrives until the user interacts.
@@ -1399,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_drive_allows_everything_once_only_while_on() {
+    fn auto_drive_allows_everything_once_after_the_countdown() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let answer = |id: &str, nonce: &str| dash::read_answer(dir, dash::App::Dash, id, nonce);
@@ -1408,15 +1511,24 @@ mod tests {
             command: None,
         };
         let (mut app, _) = App::new(dir.to_path_buf(), None);
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
 
         let waiting = hook_asks(dir, "a", command());
-        let _ = app.update(Message::Tick);
+        let _ = app.tick(start);
+        let _ = app.tick(start + AUTO_WAIT * 2);
         assert_eq!(answer("a", &waiting), None, "off at start");
-        assert_eq!(app.queue.items.len(), 1);
+        assert!(app.next_auto(start).is_none());
 
-        // Turning it on answers what already waits, then every kind of prompt that arrives.
+        // What already waits gets a full countdown from when auto drive is turned on.
         let _ = app.update(Message::ToggleAuto);
-        assert_eq!(answer("a", &waiting), Some(Choice::Once));
+        let on = Instant::now();
+        assert_eq!(answer("a", &waiting), None);
+        let left = app.next_auto(on).unwrap().1;
+        assert!(left <= AUTO_WAIT && left + second > AUTO_WAIT);
+
+        // Every kind of prompt that arrives later gets its own.
+        let later = on + second * 4;
         let path = hook_asks(
             dir,
             "b",
@@ -1435,18 +1547,55 @@ mod tests {
                 remember: false,
             },
         );
-        let _ = app.update(Message::Tick);
+        let _ = app.tick(later);
+        assert_eq!(app.queue.items.len(), 3);
+        assert!(app.alert.is_none() && app.chime.is_none(), "no chime");
+        let _ = app.tick(on + AUTO_WAIT);
+        assert_eq!(answer("a", &waiting), Some(Choice::Once));
+        assert_eq!(answer("b", &path), None, "still counting down");
+        let _ = app.tick(later + AUTO_WAIT);
         assert_eq!(answer("b", &path), Some(Choice::Once));
         assert_eq!(answer("c", &tool), Some(Choice::Once));
         assert!(app.queue.items.is_empty());
-        assert!(app.alert.is_none() && app.chime.is_none(), "no alerts");
         assert_eq!(app.queue.history.len(), 3);
         assert!(app.queue.history.iter().all(|d| d.outcome == Outcome::Auto));
+    }
 
+    #[test]
+    fn the_user_can_step_in_during_the_countdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let answer = |id: &str, nonce: &str| dash::read_answer(dir, dash::App::Dash, id, nonce);
+        let command = || Request::Command {
+            commands: vec!["make".into()],
+            command: None,
+        };
+        let (mut app, _) = App::new(dir.to_path_buf(), None);
         let _ = app.update(Message::ToggleAuto);
-        let after = hook_asks(dir, "d", command());
-        let _ = app.update(Message::Tick);
-        assert_eq!(answer("d", &after), None, "off again");
+        let start = Instant::now();
+
+        // Denied by the user: auto drive doesn't answer it again.
+        let denied = hook_asks(dir, "a", command());
+        let _ = app.tick(start);
+        app.queue.review("a", start);
+        app.answer(Choice::Deny, start + queue::ARM_DELAY);
+        let _ = app.tick(start + AUTO_WAIT);
+        assert_eq!(answer("a", &denied), Some(Choice::Deny));
+
+        // Turned off mid-count: the prompt waits for the user.
+        let kept = hook_asks(dir, "b", command());
+        let _ = app.tick(start);
+        let _ = app.update(Message::ToggleAuto);
+        let _ = app.tick(start + AUTO_WAIT * 2);
+        assert_eq!(answer("b", &kept), None);
         assert_eq!(app.queue.items.len(), 1);
+    }
+
+    #[test]
+    fn countdown_seconds_round_up() {
+        assert_eq!(secs(AUTO_WAIT), 10);
+        assert_eq!(secs(Duration::from_millis(9_001)), 10);
+        assert_eq!(secs(Duration::from_millis(200)), 1);
+        assert_eq!(secs(Duration::ZERO), 0);
     }
 }

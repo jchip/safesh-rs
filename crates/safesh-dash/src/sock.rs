@@ -210,6 +210,7 @@ mod tests {
         let (hook, mut rx) = hook_sends("s3").await;
         let a = arrival(&mut rx).await;
         let _ = app.update(crate::Message::Sock(Event::Arrived(a)));
+        let _ = app.tick(std::time::Instant::now() + crate::AUTO_WAIT);
 
         let mut line = String::new();
         BufReader::new(hook).read_line(&mut line).await.unwrap();
