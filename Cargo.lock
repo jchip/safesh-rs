@@ -4406,6 +4406,7 @@ dependencies = [
  "safesh-approval",
  "safesh-policy",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

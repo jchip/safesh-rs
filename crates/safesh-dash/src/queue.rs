@@ -16,6 +16,8 @@ const HISTORY_MAX: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Answered(Choice),
+    /// Allowed once by auto drive, with no look from the user.
+    Auto,
     /// Left the queue without an answer here: the hook stopped waiting or quit.
     Expired,
 }
@@ -46,6 +48,12 @@ pub struct Tab {
 #[must_use]
 pub fn session_key(p: &PromptFile) -> &str {
     p.prompt.session.as_deref().unwrap_or("")
+}
+
+fn add_session(sessions: &mut Vec<String>, key: &str) {
+    if !sessions.iter().any(|s| s == key) {
+        sessions.push(key.to_string());
+    }
 }
 
 /// The tmux pane or the directory name, then the start of the session id.
@@ -283,10 +291,7 @@ impl Queue {
             }
         }
         for p in &self.items {
-            let k = session_key(p);
-            if !self.sessions.iter().any(|s| s == k) {
-                self.sessions.push(k.to_string());
-            }
+            add_session(&mut self.sessions, session_key(p));
         }
         // A new prompt takes the screen from a past one, not from a waiting one the user picked.
         if arrived {
@@ -366,6 +371,14 @@ impl Queue {
         self.picked = None;
         self.reviewing = None;
         self.follow();
+        self.sync(now);
+    }
+
+    /// Puts a prompt that auto drive answered in the history, whether or not it was waiting.
+    pub fn auto_answered(&mut self, file: PromptFile, now: Instant) {
+        self.items.retain(|p| p.prompt.id != file.prompt.id);
+        add_session(&mut self.sessions, session_key(&file));
+        self.record(file, Outcome::Auto);
         self.sync(now);
     }
 
@@ -481,6 +494,20 @@ mod tests {
         // The answered prompt is gone from the next listing: it must not be recorded twice.
         q.set(vec![pf("c", 3)], t);
         assert_eq!(q.history.len(), 2);
+    }
+
+    #[test]
+    fn auto_answers_are_marked_in_the_history() {
+        let t = Instant::now();
+        let mut q = tabbed(t);
+        q.set(vec![pf("a", 1), pf("b", 2)], t);
+        // One that was waiting, and one that never got to wait.
+        q.auto_answered(pf("a", 1), t);
+        q.auto_answered(in_session("c", 3, "s1"), t);
+        assert!(!q.set(vec![pf("b", 2)], t), "nothing new is waiting");
+        assert_eq!(open_id(&q), Some("b"));
+        assert_eq!(history(&q), [("c", Outcome::Auto), ("a", Outcome::Auto)]);
+        assert_eq!(q.tabs().len(), 2, "the new session gets its tab");
     }
 
     #[test]

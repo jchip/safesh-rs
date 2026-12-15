@@ -164,6 +164,7 @@ On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.a
 - Answered prompts, and prompts that expired unanswered, move to the History list below. Click one to see it and what happened. History is kept in memory only, so it is gone when you quit the app.
 - Drag the divider to resize the list. The command shows in a box where you can select and copy it.
 - Answer with a button or keys `1`-`5`. Keys work only after you click in the window, and stop again when it loses focus. So keys meant for another app can't answer a prompt when the window pops up. Choices are also ignored for 1 second after a prompt opens.
+- **Auto drive**, the button at the top right, answers "Allow once" to every prompt while it is on: commands, paths and Claude Code's own permission prompts, from every session. Turning it on also answers the prompts already waiting. There is no chime and the window stays where it is. History marks these "Allow once (auto)". What the policy denies without asking stays denied. It is always off when the app starts.
 - The window comes to the front when a prompt arrives, and the chime plays. The app plays the global `approval.sound`; project configs don't change it.
 - With a custom `approval.channels` list, add `"dashboard"` to use it.
 - It detaches from the shell, so the command returns at once. Pass `--foreground` to keep it attached and see its errors.

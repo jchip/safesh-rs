@@ -203,6 +203,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_drive_answers_on_the_connection() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::App::new(t.path().to_path_buf(), None);
+        let _ = app.update(crate::Message::ToggleAuto);
+        let (hook, mut rx) = hook_sends("s3").await;
+        let a = arrival(&mut rx).await;
+        let _ = app.update(crate::Message::Sock(Event::Arrived(a)));
+
+        let mut line = String::new();
+        BufReader::new(hook).read_line(&mut line).await.unwrap();
+        let answer: SockAnswer = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer.choice, Choice::Once);
+    }
+
+    #[tokio::test]
     async fn hook_hanging_up_takes_the_prompt_away() {
         let (hook, mut rx) = hook_sends("s2").await;
         let a = arrival(&mut rx).await;

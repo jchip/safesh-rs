@@ -6,7 +6,7 @@
 //! is open and any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
-//! can't answer.
+//! can't answer. With auto drive on, every prompt is allowed once as it arrives.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -223,6 +223,8 @@ struct App {
     body_for: String,
     /// Prompts that came over the socket, each with its way back to the hook.
     sock: Vec<sock::Arrival>,
+    /// Auto drive: allow every prompt once, without asking. Never saved, so it starts off.
+    auto: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +243,7 @@ enum Message {
     Tab(Option<String>),
     CloseTab(String),
     DismissAlert,
+    ToggleAuto,
     Review(String),
     Back,
     Answer(Choice),
@@ -272,11 +275,15 @@ impl App {
             body: text_editor::Content::new(),
             body_for: String::new(),
             sock: Vec::new(),
+            auto: false,
         };
         (app, window::latest().map(Message::Window))
     }
 
     fn title(&self) -> String {
+        if self.auto {
+            return "safesh: auto drive on".into();
+        }
         match self.queue.items.len() {
             0 => "safesh".into(),
             n => format!("safesh: {n} waiting"),
@@ -325,6 +332,11 @@ impl App {
             }
             Message::Unfocused => self.keys = false,
             Message::DismissAlert => self.acknowledge(),
+            Message::ToggleAuto => {
+                self.acknowledge();
+                self.auto = !self.auto;
+                return self.tick(now);
+            }
             Message::Sock(sock::Event::Arrived(a)) => {
                 self.sock.retain(|s| s.file.prompt.id != a.file.prompt.id);
                 self.sock.push(a);
@@ -417,6 +429,16 @@ impl App {
         let mut items = dash::list_prompts(&self.state_dir, dash::App::Dash);
         items.extend(self.sock.iter().map(|s| s.file.clone()));
         items.sort_by(|a, b| (a.arrived_ms, &a.prompt.id).cmp(&(b.arrived_ms, &b.prompt.id)));
+        if self.auto {
+            // One that can't be answered stays in the queue, like any other prompt.
+            items.retain(|p| {
+                let sent = self.send(p, Choice::Once);
+                if sent {
+                    self.queue.auto_answered(p.clone(), now);
+                }
+                !sent
+            });
+        }
         let newest = items
             .iter()
             .rev()
@@ -488,13 +510,24 @@ impl App {
         if !self.queue.armed(now) {
             return;
         }
-        let Some(p) = self.queue.open() else {
+        let Some(p) = self.queue.open().cloned() else {
             return;
         };
         if !p.prompt.request.choices().contains(&choice) {
             return;
         }
-        let sent = match self
+        if self.send(&p, choice) {
+            self.error = None;
+            self.queue.answered(choice, now);
+            platform_set_waiting(self.queue.items.len());
+        } else {
+            self.error = Some("Could not send the answer.".into());
+        }
+    }
+
+    /// Sends the answer to the prompt's hook. Returns whether it went out.
+    fn send(&mut self, p: &PromptFile, choice: Choice) -> bool {
+        match self
             .sock
             .iter()
             .position(|s| s.file.prompt.id == p.prompt.id)
@@ -509,13 +542,6 @@ impl App {
                 choice,
             )
             .is_some(),
-        };
-        if sent {
-            self.error = None;
-            self.queue.answered(choice, now);
-            platform_set_waiting(self.queue.items.len());
-        } else {
-            self.error = Some("Could not send the answer.".into());
         }
     }
 
@@ -567,7 +593,7 @@ impl App {
     }
 
     /// "All sessions", then one tab per session, each with its count of waiting prompts.
-    /// Idle session tabs (0 waiting) show a close button.
+    /// Idle session tabs (0 waiting) show a close button. The auto drive switch is on the right.
     fn tab_bar(&self) -> Element<'_, Message> {
         let all = tab_button(
             "All sessions".into(),
@@ -585,9 +611,17 @@ impl App {
         });
         let bar = row![all].extend(tabs).spacing(4).padding([6, 10]);
         let highlighted = self.alert.is_some();
-        container(scrollable(bar).direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(4).scroller_width(4),
-        )))
+        let tabs = scrollable(bar)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .width(Fill);
+        container(
+            row![tabs, auto_button(self.auto)]
+                .spacing(8)
+                .padding(Padding::ZERO.right(10.0))
+                .align_y(Center),
+        )
         .width(Fill)
         .style(move |t: &Theme| {
             let p = t.extended_palette();
@@ -783,6 +817,7 @@ impl App {
         let tone = match d.outcome {
             Outcome::Answered(Choice::Deny) => Tone::Danger,
             Outcome::Answered(_) => Tone::Success,
+            Outcome::Auto => Tone::Warning,
             Outcome::Expired => Tone::Neutral,
         };
         column![
@@ -1002,6 +1037,28 @@ fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, 
                 ..container::Style::default()
             }
         })
+        .into()
+}
+
+/// The auto drive switch: red while it is on, since nothing is reviewed then.
+fn auto_button<'a>(on: bool) -> Element<'a, Message> {
+    let label = if on {
+        "Auto drive: ON"
+    } else {
+        "Auto drive: off"
+    };
+    button(text(label).size(13).font(BOLD))
+        .padding([5, 12])
+        .style(move |t, s| {
+            let mut st = if on {
+                button::danger(t, s)
+            } else {
+                quiet_button(t, s)
+            };
+            st.border = st.border.rounded(6);
+            st
+        })
+        .on_press(Message::ToggleAuto)
         .into()
 }
 
@@ -1251,6 +1308,7 @@ fn outcome_text(theme: &Theme, o: Outcome) -> text::Style {
     match o {
         Outcome::Answered(Choice::Deny) => text::danger(theme),
         Outcome::Answered(_) => text::success(theme),
+        Outcome::Auto => text::warning(theme),
         Outcome::Expired => text::secondary(theme),
     }
 }
@@ -1278,6 +1336,7 @@ fn code_box(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
 fn outcome(o: Outcome) -> String {
     match o {
         Outcome::Answered(c) => c.label().to_string(),
+        Outcome::Auto => format!("{} (auto)", Choice::Once.label()),
         Outcome::Expired => "Expired".into(),
     }
 }
@@ -1325,5 +1384,69 @@ mod tests {
         assert_eq!(key_choice(&path, "4"), None);
         assert_eq!(key_choice(&path, "5"), Some(Choice::Deny));
         assert_eq!(key_choice(&path, "x"), None);
+    }
+
+    /// Queues a prompt through the files, as a hook does, and returns its nonce.
+    fn hook_asks(dir: &std::path::Path, id: &str, request: Request) -> String {
+        let prompt = safesh_approval::Prompt {
+            id: id.into(),
+            cwd: "/p".into(),
+            request,
+            tmux: None,
+            session: None,
+        };
+        dash::write_prompt(dir, dash::App::Dash, &prompt, dash::now_ms() + 60_000).unwrap()
+    }
+
+    #[test]
+    fn auto_drive_allows_everything_once_only_while_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let answer = |id: &str, nonce: &str| dash::read_answer(dir, dash::App::Dash, id, nonce);
+        let command = || Request::Command {
+            commands: vec!["make".into()],
+            command: None,
+        };
+        let (mut app, _) = App::new(dir.to_path_buf(), None);
+
+        let waiting = hook_asks(dir, "a", command());
+        let _ = app.update(Message::Tick);
+        assert_eq!(answer("a", &waiting), None, "off at start");
+        assert_eq!(app.queue.items.len(), 1);
+
+        // Turning it on answers what already waits, then every kind of prompt that arrives.
+        let _ = app.update(Message::ToggleAuto);
+        assert_eq!(answer("a", &waiting), Some(Choice::Once));
+        let path = hook_asks(
+            dir,
+            "b",
+            Request::Path {
+                path: "/x".into(),
+                op: PathOperation::Write,
+                command: None,
+            },
+        );
+        let tool = hook_asks(
+            dir,
+            "c",
+            Request::Tool {
+                tool: "Edit".into(),
+                detail: "{}".into(),
+                remember: false,
+            },
+        );
+        let _ = app.update(Message::Tick);
+        assert_eq!(answer("b", &path), Some(Choice::Once));
+        assert_eq!(answer("c", &tool), Some(Choice::Once));
+        assert!(app.queue.items.is_empty());
+        assert!(app.alert.is_none() && app.chime.is_none(), "no alerts");
+        assert_eq!(app.queue.history.len(), 3);
+        assert!(app.queue.history.iter().all(|d| d.outcome == Outcome::Auto));
+
+        let _ = app.update(Message::ToggleAuto);
+        let after = hook_asks(dir, "d", command());
+        let _ = app.update(Message::Tick);
+        assert_eq!(answer("d", &after), None, "off again");
+        assert_eq!(app.queue.items.len(), 1);
     }
 }
