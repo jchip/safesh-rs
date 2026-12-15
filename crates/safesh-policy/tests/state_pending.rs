@@ -54,13 +54,27 @@ fn pend_1_ids_differ() {
     assert!(!a.is_empty() && !b.is_empty());
 }
 
+/// One run can ask about two things at once, such as both sides of a pipe.
+#[test]
+fn ids_differ_within_one_millisecond() {
+    let threads: Vec<_> = (0..4)
+        .map(|_| std::thread::spawn(|| (0..500).map(|_| generate_pending_id()).collect::<Vec<_>>()))
+        .collect();
+    let ids: std::collections::HashSet<String> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2000);
+}
+
 #[test]
 fn pend_2_id_format() {
     let id = generate_pending_id();
     let parts: Vec<&str> = id.split('-').collect();
-    assert_eq!(parts.len(), 2);
+    assert_eq!(parts.len(), 3);
     assert!(parts[0].parse::<u64>().unwrap() > 0);
     assert!(parts[1].parse::<u32>().unwrap() > 0);
+    assert!(parts[2].parse::<u64>().is_ok());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! State file locations and id generation.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::StateError;
@@ -39,13 +40,18 @@ pub fn session_file_path(
     Ok(dir.join(format!("session-{session_id}.json")))
 }
 
-/// `<unix millis>-<pid>`.
+/// `<unix millis>-<pid>-<count>`. The count keeps ids made in the same millisecond apart.
 #[must_use]
 pub fn generate_temp_id() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    format!("{ms}-{}", std::process::id())
+    format!(
+        "{ms}-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// Rejects ids that are empty or could escape the state dir, such as `../x`.

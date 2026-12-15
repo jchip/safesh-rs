@@ -56,7 +56,7 @@ pub enum PendingKind {
     Path,
 }
 
-/// `<unix millis>-<pid>`.
+/// `<unix millis>-<pid>-<count>`.
 #[must_use]
 pub fn generate_pending_id() -> String {
     generate_temp_id()
