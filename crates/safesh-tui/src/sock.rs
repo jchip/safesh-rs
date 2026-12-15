@@ -111,6 +111,8 @@ mod unix {
         }
         // Ends the reader thread too.
         let _ = conn.shutdown(Shutdown::Both);
+        // Before `Gone`, so a late answer fails instead of counting as sent.
+        drop(rx);
         let _ = out.send(Event::Gone(id));
     }
 }
