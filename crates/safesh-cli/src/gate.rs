@@ -318,8 +318,12 @@ impl PolicyGate {
                 &why.into_iter().collect::<Vec<_>>(),
             )));
         }
-        // Only path problems: offer a path grant, as TS did for sandbox path errors.
-        if let [Problem::Path { path, access, .. }] = problems.as_slice() {
+        // Only path problems: offer a path grant, as TS did for sandbox path errors. With more
+        // than one, ask for the first; the next check asks for the next. A command grant can't
+        // clear a path problem, so asking for the command would block again on every retry.
+        if let Some(Problem::Path { path, access, .. }) = problems.first()
+            && problems.iter().all(|p| matches!(p, Problem::Path { .. }))
+        {
             return Err(self.block_path(path, *access, req.cwd, Some(&req.argv)));
         }
         let mut commands = Vec::new();
@@ -441,5 +445,44 @@ mod tests {
             .expect("pending id in error message");
         let pending = read_pending_path(&host, id).unwrap();
         assert_eq!(PathBuf::from(pending.cwd), project);
+    }
+
+    #[test]
+    fn exec_with_two_blocked_paths_asks_for_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let exe = std::env::current_exe().unwrap();
+        let outside_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let a = outside_dir.path().join("a");
+        let b = outside_dir.path().join("b");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut host = HostEnv::from_process();
+        host.home = dir.path().join("home");
+        host.tmpdir = Some(dir.path().join("tmp"));
+        host.state_dir = dir.path().join("state");
+        let ctx = Context::load_granted(host, &project, None, |c| {
+            c.permissions
+                .get_or_insert_with(Default::default)
+                .run
+                .get_or_insert_with(Vec::new)
+                .push("/bin/rm".into());
+        })
+        .unwrap();
+        let gate = PolicyGate::new(ctx, Some("script-1".into()), false);
+        let argv: Vec<String> = ["rm", "-rf", &a.to_string_lossy(), &b.to_string_lossy()]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let req = ExecRequest {
+            program: Path::new("/bin/rm"),
+            argv,
+            cwd: &project,
+        };
+        // A command grant can't clear a path problem, so `retry` would block again forever.
+        let err = gate.decide_exec(&req).unwrap_err().message;
+        assert!(err.contains("retry-path"), "{err}");
+        assert!(err.contains(&*a.to_string_lossy()), "{err}");
     }
 }
