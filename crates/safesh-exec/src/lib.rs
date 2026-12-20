@@ -89,13 +89,13 @@ impl PolicyLauncher {
     /// Re-route nested shells, and agent scripts whose `#!` names a shell, to `safesh shell`,
     /// keeping their arguments. A direct `safesh` exec keeps its arguments. Both get the run's
     /// context env over whatever the script set.
-    fn reroute_shell(&self, req: &mut LaunchRequest, add_self_pid: bool) {
+    fn reroute_shell(&self, req: &mut LaunchRequest, add_self_pid: bool) -> Result<(), io::Error> {
         let Some(ctx) = self.ctx.as_deref() else {
-            return;
+            return Ok(());
         };
         if is_safesh(&req.program) {
             Self::set_nested_env(ctx, req, add_self_pid);
-            return;
+            return Ok(());
         }
         let mut name = req.argv0.clone();
         let mut lead = Vec::new();
@@ -103,15 +103,35 @@ impl PolicyLauncher {
         if !shebang::is_shell(&req.program.to_string_lossy()) {
             let abs = req.working_dir.join(&req.program);
             if !ctx.gate.runs_in_engine(&abs, &req.working_dir) {
-                return;
+                return Ok(());
             }
             // Start the shell the way the kernel would: `<shell> [opts] <script> <args>`.
-            let Some((interp, opts)) = shebang::shell_shebang(&abs) else {
-                return;
+            let exec = match shebang::classify_script(&abs) {
+                Some(shebang::ScriptKind::Shell(exec)) => exec,
+                Some(shebang::ScriptKind::Native) | None => return Ok(()),
+                Some(shebang::ScriptKind::Unsupported(reason)) => {
+                    return Err(abort(&format!("[SAFESH] BLOCKED: {reason}")));
+                }
             };
-            name = interp;
-            lead = opts;
-            lead.push(req.program.to_string_lossy().into_owned());
+            if exec.clear_env {
+                req.env.clear();
+            }
+            for k in &exec.unset_vars {
+                req.env.retain(|(ek, _)| ek != k);
+            }
+            for (k, v) in &exec.set_vars {
+                req.env.retain(|(ek, _)| ek != k);
+                req.env.push((k.clone(), v.clone()));
+            }
+            let script_arg = if let Some(dir) = &exec.chdir {
+                req.working_dir = req.working_dir.join(dir);
+                abs.to_string_lossy().into_owned()
+            } else {
+                req.program.to_string_lossy().into_owned()
+            };
+            name = exec.interp;
+            lead = exec.opts;
+            lead.push(script_arg);
         }
         req.program.clone_from(&ctx.self_exe);
         let mut args = vec![
@@ -125,6 +145,7 @@ impl PolicyLauncher {
         req.args = args;
         req.argv0 = "safesh".into();
         Self::set_nested_env(ctx, req, add_self_pid);
+        Ok(())
     }
 
     fn set_nested_env(ctx: &Ctx, req: &mut LaunchRequest, add_self_pid: bool) {
@@ -239,7 +260,7 @@ fn exit_on_child_denial() {
 impl ProcessLauncher for PolicyLauncher {
     fn spawn(&self, mut request: LaunchRequest) -> Result<ChildProcess, io::Error> {
         self.check_exec(&request)?;
-        self.reroute_shell(&mut request, true);
+        self.reroute_shell(&mut request, true)?;
         let child = DefaultProcessLauncher.spawn(request)?;
         if let (Ok(ctx), Some(pid)) = (self.ctx(), child.pid()) {
             ctx.gate.spawned(pid);
@@ -251,7 +272,9 @@ impl ProcessLauncher for PolicyLauncher {
         if let Err(e) = self.check_exec(&request) {
             return e;
         }
-        self.reroute_shell(&mut request, false);
+        if let Err(e) = self.reroute_shell(&mut request, false) {
+            return e;
+        }
         DefaultProcessLauncher.exec(request)
     }
 

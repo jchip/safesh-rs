@@ -373,3 +373,67 @@ fn gap8_rm_literal_workspace_filename_outside_is_blocked() {
     );
     assert!(!e.proj.join("ok.txt").exists());
 }
+
+#[cfg(unix)]
+fn write_exec_script(e: &Env, rel: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    e.write(rel, body);
+    std::fs::set_permissions(e.proj.join(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn project_script_env_flags_and_no_shebang_are_gated() {
+    let e = Env::new();
+    let victim = e.outside.join("victim.txt");
+    let v = sh_word(&victim);
+    let cases = [
+        ("del_env_i.sh", format!("#!/usr/bin/env -S -i bash\n/bin/rm {v}\n")),
+        ("del_env_var.sh", format!("#!/usr/bin/env -S FOO=1 bash\n/bin/rm {v}\n")),
+        ("del_env_u.sh", format!("#!/usr/bin/env -S -u PATH bash\n/bin/rm {v}\n")),
+        ("del_noshebang.sh", format!("/bin/rm {v}\n")),
+        ("del_empty_shebang.sh", format!("#!\n/bin/rm {v}\n")),
+        ("del_env_quoted.sh", format!("#!/usr/bin/env -S 'bash'\n/bin/rm {v}\n")),
+    ];
+    for (name, body) in cases {
+        std::fs::write(&victim, "keep").unwrap();
+        write_exec_script(&e, name, &body);
+        let r = e.hook_run(&format!("./{name}; echo after"));
+        assert_eq!(
+            r.code, 126,
+            "{name}: stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert!(r.stderr.contains("[SAFESH]"), "{name}: {}", r.stderr);
+        assert!(!r.stdout.contains("after"), "{name}: {}", r.stdout);
+        assert!(victim.exists(), "{name}: deleted outside victim");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn project_script_env_flags_and_no_shebang_allowed_inside_project() {
+    let e = Env::new();
+    e.write("junk1", "x");
+    e.write("junk2", "x");
+    write_exec_script(
+        &e,
+        "ok_env_var.sh",
+        "#!/usr/bin/env -S FOO=hello bash\necho \"val=$FOO\"\n/bin/rm junk1\n",
+    );
+    let r = e.hook_run("./ok_env_var.sh");
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert_eq!(r.stdout.trim(), "val=hello");
+    assert!(!e.proj.join("junk1").exists());
+
+    write_exec_script(&e, "ok_env_i.sh", "#!/usr/bin/env -S -i bash\necho clean\n");
+    let r = e.hook_run("./ok_env_i.sh");
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert_eq!(r.stdout.trim(), "clean");
+
+    write_exec_script(&e, "ok_noshebang.sh", "echo plain\n/bin/rm junk2\n");
+    let r = e.hook_run("./ok_noshebang.sh");
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert_eq!(r.stdout.trim(), "plain");
+    assert!(!e.proj.join("junk2").exists());
+}
