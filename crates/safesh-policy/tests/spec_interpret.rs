@@ -1011,6 +1011,58 @@ fn find_fprint_writes_file() {
 }
 
 #[test]
+fn find_double_dash_and_bsd_f_roots() {
+    assert_eq!(
+        go(&["find", "--", "/outside", "-delete"]),
+        vec![run("find"), w("/outside")]
+    );
+    assert_eq!(
+        go(&["find", "--", "/outside", "-exec", "rm", "{}", ";"]),
+        vec![run("find"), run("rm"), w("/outside")]
+    );
+    assert_eq!(
+        go(&["find", "-f/outside", "--", "-delete"]),
+        vec![run("find"), w("/outside")]
+    );
+    assert_eq!(
+        go(&["find", "-Pf", "/outside", "--", "-delete"]),
+        vec![run("find"), w("/outside")]
+    );
+    assert_eq!(
+        go(&["find", "-Pf/outside", "--", "-delete"]),
+        vec![run("find"), w("/outside")]
+    );
+    assert_eq!(
+        go(&["find", "-f"]),
+        vec![run("find"), ask("find: cannot read its arguments")]
+    );
+    assert_eq!(
+        go(&["find", "-Pf"]),
+        vec![run("find"), ask("find: cannot read its arguments")]
+    );
+}
+
+#[test]
+fn find_ordinary_primaries_and_double_dash_inside() {
+    assert_eq!(
+        go(&["find", "--", ".", "-name", "*.o", "-delete"]),
+        vec![run("find"), w(".")]
+    );
+    assert_eq!(
+        go(&["find", "-fprint", "list.txt"]),
+        vec![run("find"), w("list.txt")]
+    );
+    assert_eq!(
+        go(&["find", "-P", "-name", "*.o", "-delete"]),
+        vec![run("find"), w(".")]
+    );
+    assert_eq!(
+        go(&["find", "-depth", "-name", "*.o", "-delete"]),
+        vec![run("find"), w(".")]
+    );
+}
+
+#[test]
 fn git_clean_writes_cwd() {
     assert_eq!(go(&["git", "clean", "-fdx"]), vec![run("git"), w(".")]);
 }

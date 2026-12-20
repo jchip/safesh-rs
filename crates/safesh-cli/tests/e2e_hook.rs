@@ -249,6 +249,25 @@ fn find_exec_outside_target_asks() {
 }
 
 #[test]
+fn find_double_dash_and_bsd_f_outside_blocked() {
+    let e = Env::new();
+    e.write("f", "x");
+    let out = sh_word(&e.outside);
+    for cmd in [
+        format!("find -- {out} -name victim.txt -delete"),
+        format!(r"find -- {out} -name victim.txt -exec rm {{}} \;"),
+        format!("find -f{out} -- -name victim.txt -delete"),
+        format!("find -Pf {out} -- -name victim.txt -delete"),
+    ] {
+        let h = e.hook(&cmd);
+        assert_ne!(h.decision(), "allow", "{cmd}: {}", h.stdout);
+        assert!(h.reason().contains("BLOCKED"), "{cmd}: {}", h.reason());
+    }
+    let ok = e.hook("find -- . -name f -delete");
+    assert_eq!(ok.decision(), "allow", "{}", ok.stdout);
+}
+
+#[test]
 fn agent_cannot_write_its_own_grants() {
     // Config and session files hold grants; a redirect into them is denied outright.
     let e = Env::new();

@@ -849,21 +849,76 @@ const FIND_VAL: &[&str] = &[
     "-context",
 ];
 
+/// `find` expression primaries that start with `-f`, so they are not read as BSD `-f<path>`.
+const FIND_F_PRIMARIES: &[&str] = &[
+    "-false",
+    "-flags",
+    "-fls",
+    "-follow",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-fstype",
+];
+
 fn find(args: &[String], out: &mut Out) -> Option<()> {
     let mut roots: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" => i += 1,
-            "-D" => i += 2,
-            // BSD `-f path` names a root.
-            "-f" => {
-                roots.extend(args.get(i + 1).cloned());
-                i += 2;
-            }
-            s if s.starts_with("-O") => i += 1,
-            _ => break,
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
         }
+        if a == "-D" {
+            args.get(i + 1)?;
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-D") || a.starts_with("-O") {
+            i += 1;
+            continue;
+        }
+        if a == "-files0-from"
+            || a.starts_with("-files0-from=")
+            || a.starts_with("--files0-from")
+        {
+            return None;
+        }
+        if FIND_F_PRIMARIES.contains(&a) {
+            break;
+        }
+        // BSD/POSIX pre-root flags: `-H`, `-L`, `-P`, `-E`, `-X`, `-d`, `-s`, `-x`, and `-f path`,
+        // standalone or clustered (`-Pf path`, `-f/path`).
+        if let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) {
+            let mut f_rest = None;
+            let mut ok = true;
+            for (j, c) in body.char_indices() {
+                if c == 'f' {
+                    f_rest = Some(&body[j + 1..]);
+                    break;
+                }
+                if !"HLPEXdsx".contains(c) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(rest) = f_rest {
+                    if rest.is_empty() {
+                        roots.push(args.get(i + 1)?.clone());
+                        i += 2;
+                    } else {
+                        roots.push(rest.to_string());
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        break;
     }
     while i < args.len()
         && !(args[i].starts_with('-') || matches!(args[i].as_str(), "(" | ")" | "!" | ","))
