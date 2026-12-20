@@ -858,17 +858,11 @@ const FIND_VAL: &[&str] = &[
 
 /// `find` expression primaries that start with `-f`, so they are not read as BSD `-f<path>`.
 const FIND_F_PRIMARIES: &[&str] = &[
-    "-false",
-    "-flags",
-    "-fls",
-    "-follow",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-fstype",
+    "-false", "-flags", "-fls", "-follow", "-fprint", "-fprint0", "-fprintf", "-fstype",
 ];
 
-fn find(args: &[String], out: &mut Out) -> Option<()> {
+/// Parses `find`'s pre-root flags and search roots, returning `(roots, follow_symlinks, next_idx)`.
+fn find_roots(args: &[String]) -> Option<(Vec<String>, bool, usize)> {
     let mut roots: Vec<String> = Vec::new();
     let mut follow_symlinks = false;
     let mut i = 0;
@@ -887,10 +881,7 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
             i += 1;
             continue;
         }
-        if a == "-files0-from"
-            || a.starts_with("-files0-from=")
-            || a.starts_with("--files0-from")
-        {
+        if a == "-files0-from" || a.starts_with("-files0-from=") || a.starts_with("--files0-from") {
             return None;
         }
         if FIND_F_PRIMARIES.contains(&a) {
@@ -944,6 +935,11 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
     if roots.is_empty() {
         roots.push(".".to_string());
     }
+    Some((roots, follow_symlinks, i))
+}
+
+fn find(args: &[String], out: &mut Out) -> Option<()> {
+    let (roots, mut follow_symlinks, mut i) = find_roots(args)?;
     let mut deleted = false;
     let mut exec_writer = false;
     while i < args.len() {

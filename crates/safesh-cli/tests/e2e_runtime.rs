@@ -388,12 +388,24 @@ fn project_script_env_flags_and_no_shebang_are_gated() {
     let victim = e.outside.join("victim.txt");
     let v = sh_word(&victim);
     let cases = [
-        ("del_env_i.sh", format!("#!/usr/bin/env -S -i bash\n/bin/rm {v}\n")),
-        ("del_env_var.sh", format!("#!/usr/bin/env -S FOO=1 bash\n/bin/rm {v}\n")),
-        ("del_env_u.sh", format!("#!/usr/bin/env -S -u PATH bash\n/bin/rm {v}\n")),
+        (
+            "del_env_i.sh",
+            format!("#!/usr/bin/env -S -i bash\n/bin/rm {v}\n"),
+        ),
+        (
+            "del_env_var.sh",
+            format!("#!/usr/bin/env -S FOO=1 bash\n/bin/rm {v}\n"),
+        ),
+        (
+            "del_env_u.sh",
+            format!("#!/usr/bin/env -S -u PATH bash\n/bin/rm {v}\n"),
+        ),
         ("del_noshebang.sh", format!("/bin/rm {v}\n")),
         ("del_empty_shebang.sh", format!("#!\n/bin/rm {v}\n")),
-        ("del_env_quoted.sh", format!("#!/usr/bin/env -S 'bash'\n/bin/rm {v}\n")),
+        (
+            "del_env_quoted.sh",
+            format!("#!/usr/bin/env -S 'bash'\n/bin/rm {v}\n"),
+        ),
     ];
     for (name, body) in cases {
         std::fs::write(&victim, "keep").unwrap();
@@ -454,7 +466,11 @@ fn find_symlink_traversal_and_trailing_slash_blocked_at_runtime() {
         r"f=$(echo find); $f . -name outlink -exec rm -rf {}/ \;; echo after",
     ] {
         let r = e.hook_run(cmd);
-        assert_eq!(r.code, 126, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+        assert_eq!(
+            r.code, 126,
+            "{cmd}: stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
         assert!(r.stderr.contains("[SAFESH]"), "{cmd}: {}", r.stderr);
         assert!(!r.stdout.contains("after"), "{cmd}: {}", r.stdout);
         assert!(keep.exists(), "{cmd}: deleted outside keep.txt");

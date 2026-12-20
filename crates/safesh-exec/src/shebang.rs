@@ -56,14 +56,10 @@ fn is_native_binary(head: &[u8]) -> bool {
     matches!(
         magic,
         // Mach-O 32/64 and fat/universal headers (big and little endian).
-        [0xfe, 0xed, 0xfa, 0xce]
-            | [0xce, 0xfa, 0xed, 0xfe]
-            | [0xfe, 0xed, 0xfa, 0xcf]
-            | [0xcf, 0xfa, 0xed, 0xfe]
-            | [0xca, 0xfe, 0xba, 0xbe]
-            | [0xbe, 0xba, 0xfe, 0xca]
-            | [0xca, 0xfe, 0xba, 0xbf]
-            | [0xbf, 0xba, 0xfe, 0xca]
+        [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+            | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
+            | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
     )
 }
 
@@ -82,18 +78,167 @@ fn has_env_split_meta(tok: &str) -> bool {
     tok.contains(['\'', '"', '\\', '$'])
 }
 
-fn take_env_val(tokens: &mut VecDeque<String>, split: bool) -> Result<String, ScriptKind> {
+fn take_env_val(tokens: &mut VecDeque<String>, split: bool) -> Result<String, String> {
     let Some(tok) = tokens.pop_front() else {
-        return Err(ScriptKind::Unsupported(
-            "env option in shebang is missing its value".into(),
-        ));
+        return Err("env option in shebang is missing its value".into());
     };
     if split && (tok.starts_with('#') || has_env_split_meta(&tok)) {
-        return Err(ScriptKind::Unsupported(
-            "env -S shebang uses quoting, escapes, or variable expansion".into(),
-        ));
+        return Err("env -S shebang uses quoting, escapes, or variable expansion".into());
     }
     Ok(tok)
+}
+
+fn parse_env_long(
+    tok: &str,
+    tokens: &mut VecDeque<String>,
+    exec: &mut ShellExec,
+    split: &mut bool,
+) -> Result<(), String> {
+    let (flag, attached) = match tok[2..].split_once('=') {
+        Some((k, v)) => (k, Some(v.to_string())),
+        None => (&tok[2..], None),
+    };
+    match flag {
+        "ignore-environment" if attached.is_none() => exec.clear_env = true,
+        "null" | "debug" if attached.is_none() => {}
+        "unset" => {
+            let v = match attached {
+                Some(v) => v,
+                None => take_env_val(tokens, *split)?,
+            };
+            exec.unset_vars.push(v);
+        }
+        "chdir" => {
+            let v = match attached {
+                Some(v) => v,
+                None => take_env_val(tokens, *split)?,
+            };
+            exec.chdir = Some(v);
+        }
+        "split-string" => {
+            *split = true;
+            if let Some(v) = attached
+                && !v.is_empty()
+            {
+                tokens.push_front(v);
+            }
+        }
+        "argv0" => {
+            if attached.is_none() {
+                take_env_val(tokens, *split)?;
+            }
+        }
+        _ => return Err(format!("unsupported env option --{flag} in shebang")),
+    }
+    Ok(())
+}
+
+fn parse_env_short(
+    tok: &str,
+    tokens: &mut VecDeque<String>,
+    exec: &mut ShellExec,
+    split: &mut bool,
+) -> Result<(), String> {
+    let body = &tok[1..];
+    for (j, c) in body.char_indices() {
+        let rest = &body[j + c.len_utf8()..];
+        match c {
+            'i' => exec.clear_env = true,
+            '0' | 'v' => {}
+            'S' => {
+                *split = true;
+                if !rest.is_empty() {
+                    tokens.push_front(rest.to_string());
+                }
+                break;
+            }
+            'u' => {
+                let v = if rest.is_empty() {
+                    take_env_val(tokens, *split)?
+                } else {
+                    rest.to_string()
+                };
+                exec.unset_vars.push(v);
+                break;
+            }
+            'C' => {
+                let v = if rest.is_empty() {
+                    take_env_val(tokens, *split)?
+                } else {
+                    rest.to_string()
+                };
+                exec.chdir = Some(v);
+                break;
+            }
+            'P' | 'a' => {
+                if rest.is_empty() {
+                    take_env_val(tokens, *split)?;
+                }
+                break;
+            }
+            _ => return Err(format!("unsupported env option -{c} in shebang")),
+        }
+    }
+    Ok(())
+}
+
+fn strip_env_chain(
+    tokens: &mut VecDeque<String>,
+    exec: &mut ShellExec,
+    split: &mut bool,
+) -> Result<(), String> {
+    while tokens
+        .front()
+        .is_some_and(|w| safesh_policy::paths::command_name(w) == "env")
+    {
+        tokens.pop_front();
+        while let Some(tok) = tokens.front() {
+            if *split && tok.starts_with('#') {
+                tokens.clear();
+                break;
+            }
+            if *split && has_env_split_meta(tok) {
+                return Err("env -S shebang uses quoting, escapes, or variable expansion".into());
+            }
+            let s = tok.as_str();
+            if s == "--" {
+                tokens.pop_front();
+                break;
+            }
+            if s == "-" {
+                tokens.pop_front();
+                exec.clear_env = true;
+                continue;
+            }
+            if s.starts_with("--") {
+                let tok = tokens.pop_front().unwrap();
+                parse_env_long(&tok, tokens, exec, split)?;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                let tok = tokens.pop_front().unwrap();
+                parse_env_short(&tok, tokens, exec, split)?;
+                continue;
+            }
+            break;
+        }
+        while let Some(tok) = tokens.front() {
+            if *split && tok.starts_with('#') {
+                tokens.clear();
+                break;
+            }
+            if *split && has_env_split_meta(tok) {
+                return Err("env -S shebang uses quoting, escapes, or variable expansion".into());
+            }
+            let Some((k, v)) = tok.split_once('=').filter(|(k, _)| !k.is_empty()) else {
+                break;
+            };
+            let (k, v) = (k.to_string(), v.to_string());
+            tokens.pop_front();
+            exec.set_vars.push((k, v));
+        }
+    }
+    Ok(())
 }
 
 fn classify_head(head: &[u8], unix_fallback: bool) -> ScriptKind {
@@ -116,158 +261,8 @@ fn classify_head(head: &[u8], unix_fallback: bool) -> ScriptKind {
 
     let mut exec = ShellExec::default();
     let mut split = false;
-    while tokens
-        .front()
-        .is_some_and(|w| safesh_policy::paths::command_name(w) == "env")
-    {
-        tokens.pop_front();
-        while let Some(tok) = tokens.front() {
-            if split && tok.starts_with('#') {
-                tokens.clear();
-                break;
-            }
-            if split && has_env_split_meta(tok) {
-                return ScriptKind::Unsupported(
-                    "env -S shebang uses quoting, escapes, or variable expansion".into(),
-                );
-            }
-            let s = tok.as_str();
-            if s == "--" {
-                tokens.pop_front();
-                break;
-            }
-            if s == "-" {
-                tokens.pop_front();
-                exec.clear_env = true;
-                continue;
-            }
-            if s.starts_with("--") {
-                let tok = tokens.pop_front().unwrap();
-                let (flag, attached) = match tok[2..].split_once('=') {
-                    Some((k, v)) => (k, Some(v.to_string())),
-                    None => (&tok[2..], None),
-                };
-                match flag {
-                    "ignore-environment" if attached.is_none() => exec.clear_env = true,
-                    "null" | "debug" if attached.is_none() => {}
-                    "unset" => {
-                        let v = match attached {
-                            Some(v) => v,
-                            None => match take_env_val(&mut tokens, split) {
-                                Ok(v) => v,
-                                Err(k) => return k,
-                            },
-                        };
-                        exec.unset_vars.push(v);
-                    }
-                    "chdir" => {
-                        let v = match attached {
-                            Some(v) => v,
-                            None => match take_env_val(&mut tokens, split) {
-                                Ok(v) => v,
-                                Err(k) => return k,
-                            },
-                        };
-                        exec.chdir = Some(v);
-                    }
-                    "split-string" => {
-                        split = true;
-                        if let Some(v) = attached
-                            && !v.is_empty()
-                        {
-                            tokens.push_front(v);
-                        }
-                    }
-                    "argv0" => {
-                        if attached.is_none()
-                            && let Err(k) = take_env_val(&mut tokens, split)
-                        {
-                            return k;
-                        }
-                    }
-                    _ => {
-                        return ScriptKind::Unsupported(format!(
-                            "unsupported env option --{flag} in shebang"
-                        ));
-                    }
-                }
-                continue;
-            }
-            if s.starts_with('-') && s.len() > 1 {
-                let tok = tokens.pop_front().unwrap();
-                let body = &tok[1..];
-                for (j, c) in body.char_indices() {
-                    let rest = &body[j + c.len_utf8()..];
-                    match c {
-                        'i' => exec.clear_env = true,
-                        '0' | 'v' => {}
-                        'S' => {
-                            split = true;
-                            if !rest.is_empty() {
-                                tokens.push_front(rest.to_string());
-                            }
-                            break;
-                        }
-                        'u' => {
-                            let v = if rest.is_empty() {
-                                match take_env_val(&mut tokens, split) {
-                                    Ok(v) => v,
-                                    Err(k) => return k,
-                                }
-                            } else {
-                                rest.to_string()
-                            };
-                            exec.unset_vars.push(v);
-                            break;
-                        }
-                        'C' => {
-                            let v = if rest.is_empty() {
-                                match take_env_val(&mut tokens, split) {
-                                    Ok(v) => v,
-                                    Err(k) => return k,
-                                }
-                            } else {
-                                rest.to_string()
-                            };
-                            exec.chdir = Some(v);
-                            break;
-                        }
-                        'P' | 'a' => {
-                            if rest.is_empty()
-                                && let Err(k) = take_env_val(&mut tokens, split)
-                            {
-                                return k;
-                            }
-                            break;
-                        }
-                        _ => {
-                            return ScriptKind::Unsupported(format!(
-                                "unsupported env option -{c} in shebang"
-                            ));
-                        }
-                    }
-                }
-                continue;
-            }
-            break;
-        }
-        while let Some(tok) = tokens.front() {
-            if split && tok.starts_with('#') {
-                tokens.clear();
-                break;
-            }
-            if split && has_env_split_meta(tok) {
-                return ScriptKind::Unsupported(
-                    "env -S shebang uses quoting, escapes, or variable expansion".into(),
-                );
-            }
-            let Some((k, v)) = tok.split_once('=').filter(|(k, _)| !k.is_empty()) else {
-                break;
-            };
-            let (k, v) = (k.to_string(), v.to_string());
-            tokens.pop_front();
-            exec.set_vars.push((k, v));
-        }
+    if let Err(reason) = strip_env_chain(&mut tokens, &mut exec, &mut split) {
+        return ScriptKind::Unsupported(reason);
     }
 
     if let Some(tok) = tokens.front() {
@@ -368,7 +363,10 @@ mod tests {
             })
         );
         assert_eq!(
-            classify_head(b"#!/usr/bin/env -S -i -u HOME -C /tmp FOO=1 bash -eu\n", true),
+            classify_head(
+                b"#!/usr/bin/env -S -i -u HOME -C /tmp FOO=1 bash -eu\n",
+                true
+            ),
             ScriptKind::Shell(ShellExec {
                 interp: "bash".into(),
                 opts: vec!["-eu".into()],
