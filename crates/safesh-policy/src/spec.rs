@@ -321,6 +321,13 @@ fn shell(args: &[String], out: &mut Out) {
 
 fn syn_all(name: &str) -> Syn {
     match name {
+        // BSD/POSIX `rm` and `rmdir` stop option parsing at the first operand, so `-f` after
+        // a path is a filename in cwd. Checking it conservatively still allows `rm foo -f` in
+        // writable dirs while blocking outside cwd.
+        "rm" | "rmdir" => Syn {
+            stop: true,
+            ..Syn::default()
+        },
         "touch" => Syn {
             short_val: "drtA",
             long_val: &["date", "reference", "time"],

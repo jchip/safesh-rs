@@ -134,6 +134,22 @@ fn rmdir_operands() {
 }
 
 #[test]
+fn rm_and_rmdir_stop_options_at_first_operand() {
+    assert_eq!(
+        go(&["rm", "/proj/ok", "-f"]),
+        vec![run("rm"), w("/proj/ok"), w("-f")]
+    );
+    assert_eq!(
+        go(&["rm", "-r", "/proj/ok", "-f"]),
+        vec![run("rm"), w("/proj/ok"), w("-f")]
+    );
+    assert_eq!(
+        go(&["rmdir", "/proj/dir", "-p"]),
+        vec![run("rmdir"), w("/proj/dir"), w("-p")]
+    );
+}
+
+#[test]
 fn touch_operands_and_value_flags() {
     // GNU/BSD touch: -d DATE, -r REF, -t STAMP take a value.
     assert_eq!(

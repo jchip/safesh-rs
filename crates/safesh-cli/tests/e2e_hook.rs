@@ -306,6 +306,20 @@ fn find_execdir_relative_path_escape_blocked() {
 }
 
 #[test]
+fn rm_option_after_operand_outside_cwd_blocked() {
+    let e = Env::new();
+    e.write("ok.txt", "x");
+    let out = sh_word(&e.outside);
+    let ok_path = sh_word(&e.proj.join("ok.txt"));
+    let h = e.hook(&format!("cd {out} && rm {ok_path} -f"));
+    assert_ne!(h.decision(), "allow", "{}", h.stdout);
+    assert!(h.reason().contains("PATH BLOCKED"), "{}", h.reason());
+
+    assert_eq!(e.hook("rm ok.txt -f").decision(), "allow");
+    assert_eq!(e.hook("rm -f ok.txt").decision(), "allow");
+}
+
+#[test]
 fn agent_cannot_write_its_own_grants() {
     // Config and session files hold grants; a redirect into them is denied outright.
     let e = Env::new();
