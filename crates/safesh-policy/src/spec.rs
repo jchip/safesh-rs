@@ -954,6 +954,7 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 i += 1;
             }
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let execdir = matches!(a, "-execdir" | "-okdir");
                 let mut j = i + 1;
                 loop {
                     let t = args.get(j)?;
@@ -969,6 +970,7 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 let inner = run(cmd, true);
                 out.writer |= inner.writer;
                 exec_writer |= inner.writer;
+                let mut asked_rel = false;
                 for item in inner.items {
                     match item {
                         Item::Path { path, access } if path.contains("{}") => {
@@ -980,6 +982,17 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                                     path: r.clone(),
                                     access,
                                 });
+                            }
+                        }
+                        Item::Path { path, .. }
+                            if execdir && !crate::paths::is_absolute_str(&path) =>
+                        {
+                            if !asked_rel {
+                                out.ask(
+                                    "find -execdir relative path runs in matched subdirectory"
+                                        .to_string(),
+                                );
+                                asked_rel = true;
                             }
                         }
                         other => out.items.push(other),

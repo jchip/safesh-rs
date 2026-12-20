@@ -288,6 +288,24 @@ fn find_follow_symlinks_and_trailing_slash_placeholder_blocked() {
 }
 
 #[test]
+fn find_execdir_relative_path_escape_blocked() {
+    let e = Env::new();
+    std::fs::create_dir_all(e.proj.join("sub/deep")).unwrap();
+    e.write("inside.txt", "x");
+    let proj = sh_word(&e.proj);
+    let h = e.hook(&format!(
+        r"cd sub/deep && find {proj} -maxdepth 1 -name inside.txt -execdir rm ../outside/victim.txt \;"
+    ));
+    assert_ne!(h.decision(), "allow", "{}", h.stdout);
+    assert!(h.reason().contains("BLOCKED"), "{}", h.reason());
+
+    let ok = e.hook(&format!(
+        r"cd sub/deep && find {proj} -maxdepth 1 -name inside.txt -execdir rm {{}} \;"
+    ));
+    assert_eq!(ok.decision(), "allow", "{}", ok.stdout);
+}
+
+#[test]
 fn agent_cannot_write_its_own_grants() {
     // Config and session files hold grants; a redirect into them is denied outright.
     let e = Env::new();

@@ -1110,6 +1110,37 @@ fn find_follow_symlinks_read_only_and_plain_placeholder_allowed() {
 }
 
 #[test]
+fn find_execdir_relative_non_placeholder_asks() {
+    for flag in ["-execdir", "-okdir"] {
+        assert_eq!(
+            go(&["find", "/proj", flag, "rm", "../outside/x", ";"]),
+            vec![
+                run("find"),
+                run("rm"),
+                ask("find -execdir relative path runs in matched subdirectory")
+            ],
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn find_execdir_placeholder_and_absolute_paths_allowed() {
+    assert_eq!(
+        go(&["find", "/proj", "-execdir", "rm", "{}", ";"]),
+        vec![run("find"), run("rm"), w("/proj")]
+    );
+    assert_eq!(
+        go(&["find", "/proj", "-execdir", "cp", "{}", "/backup", ";"]),
+        vec![run("find"), run("cp"), w("/backup")]
+    );
+    assert_eq!(
+        go(&["find", "/proj", "-execdir", "grep", "x", "{}", ";"]),
+        vec![run("find"), run("grep")]
+    );
+}
+
+#[test]
 fn git_clean_writes_cwd() {
     assert_eq!(go(&["git", "clean", "-fdx"]), vec![run("git"), w(".")]);
 }
