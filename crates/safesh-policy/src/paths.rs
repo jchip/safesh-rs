@@ -319,8 +319,10 @@ pub fn compute_home_dot_dir_defaults(home: Option<&Path>) -> Vec<String> {
 }
 
 /// Fold the macOS `/private/tmp` spelling onto `/tmp`.
-fn fold_private_tmp(path: PathBuf) -> PathBuf {
+#[must_use]
+pub fn fold_private_tmp(path: PathBuf) -> PathBuf {
     match path.strip_prefix("/private/tmp") {
+        Ok(rest) if rest.as_os_str().is_empty() => PathBuf::from("/tmp"),
         Ok(rest) => Path::new("/tmp").join(rest),
         Err(_) => path,
     }

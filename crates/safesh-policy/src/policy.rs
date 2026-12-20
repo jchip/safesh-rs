@@ -23,8 +23,8 @@ use crate::effect::{Access, Decision, Reason, Request};
 use crate::host::HostEnv;
 use crate::paths::{
     clean_canonical, command_name, compute_home_dot_dir_defaults, compute_path_dir_defaults,
-    compute_temp_dir_defaults, expand_path, has_path_sep, is_absolute_str, is_path_within,
-    is_path_within_any, resolve_lexical, resolve_path, same_path,
+    compute_temp_dir_defaults, expand_path, fold_private_tmp, has_path_sep, is_absolute_str,
+    is_path_within, is_path_within_any, resolve_lexical, resolve_path, same_path,
 };
 use crate::project::normalize_workspace_roots;
 use sys::HostSys;
@@ -234,6 +234,7 @@ impl Policy {
         };
         let deno = Deno::new(&lists, host, cwd)?;
         let explicit_write = with_canonical(&abs(perms.write.as_deref().unwrap_or_default()));
+        let roots = with_canonical(&abs(&roots));
 
         Ok(Self {
             deno,
@@ -425,11 +426,8 @@ impl Policy {
     }
 
     fn within_roots(&self, path: &str, cwd: &Path) -> bool {
-        let cwd_s = cwd.to_string_lossy();
-        let path = resolve_lexical(&cwd_s, path);
-        self.roots
-            .iter()
-            .any(|root| is_path_within(&path, &resolve_lexical(&cwd_s, root)))
+        let path = resolve_lexical(&cwd.to_string_lossy(), path);
+        is_path_within_any(&path, &self.roots)
     }
 }
 
@@ -577,16 +575,19 @@ fn is_run_path(entry: &str) -> bool {
     has_path_sep(entry) || entry.contains('\\') || entry.starts_with('~') || entry.starts_with("${")
 }
 
-/// Paths in both lexical and canonical form, so entries under a symlinked dir (macOS `/tmp`,
-/// `/var`) match canonical query paths.
+/// Paths in lexical, canonical, and `/tmp`-folded form, so entries under a symlinked dir
+/// (macOS `/tmp`, `/var`, or a symlinked project root) match resolved query paths.
 fn with_canonical(paths: &[PathBuf]) -> Vec<String> {
     let mut out = Vec::with_capacity(paths.len() * 2);
-    for p in paths {
+    let mut push = |p: PathBuf| {
         out.push(p.to_string_lossy().into_owned());
-        if let Ok(c) = soft_canonicalize::soft_canonicalize(p).map(clean_canonical)
-            && c != *p
-        {
-            out.push(c.to_string_lossy().into_owned());
+        let folded = fold_private_tmp(p);
+        out.push(folded.to_string_lossy().into_owned());
+    };
+    for p in paths {
+        push(p.clone());
+        if let Ok(c) = soft_canonicalize::soft_canonicalize(p).map(clean_canonical) {
+            push(c);
         }
     }
     dedupe(out)

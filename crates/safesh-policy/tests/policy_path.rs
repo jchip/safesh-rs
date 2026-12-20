@@ -411,3 +411,69 @@ fn gap1_symlink_dotdot_escape_is_blocked() {
         &proj.join("inside.txt"),
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn gap6_private_tmp_deny_write_and_protected_dirs_hold() {
+    let f = fx();
+    let outside = Path::new("/private/tmp/safesh-gap6-outside");
+    let proj = Path::new("/private/tmp/safesh-gap6-proj");
+    let c = with_perms(cfg(proj), |p| {
+        p.deny_write = Some(s(&[outside.to_str().unwrap()]));
+    });
+    let p = policy(&c, proj, &f.host);
+
+    // denyWrite spelled `/private/tmp/...` must deny both spellings.
+    assert_denied(&write_access(&p, &outside.join("a"), proj));
+    assert_denied(&write_access(
+        &p,
+        Path::new("/tmp/safesh-gap6-outside/a"),
+        proj,
+    ));
+
+    // Protected safesh dirs under a `/private/tmp` project must stay denied.
+    assert_denied(&write_access(
+        &p,
+        Path::new(".config/safesh/config.local.json"),
+        proj,
+    ));
+    assert_denied(&write_access(
+        &p,
+        Path::new(".temp/safesh/session-s1.json"),
+        proj,
+    ));
+
+    // Control: ordinary project file under `/private/tmp` stays writable.
+    assert!(write_access(&p, Path::new("src/a.rs"), proj).is_allow());
+}
+
+#[test]
+#[cfg(unix)] // symlinks need admin or Developer Mode on Windows
+fn gap6_block_project_dir_write_on_symlinked_project() {
+    let mut f = fx();
+    let real_proj = f.root.join("project");
+    let sym_proj = f.root.join("sym-project");
+    fs_err::create_dir_all(real_proj.join("build")).unwrap();
+    std::os::unix::fs::symlink(&real_proj, &sym_proj).unwrap();
+
+    // Put `f.root` in default temp write dirs (like `/tmp`), so a missed `within_roots`
+    // allows writes outright instead of returning `ProjectDirWriteBlocked`.
+    f.host.tmpdir = Some(f.root.clone());
+    let mut c = with_perms(cfg(&sym_proj), |p| {
+        p.write = Some(s(&[sym_proj.join("build").to_str().unwrap()]));
+    });
+    c.block_project_dir_write = Some(true);
+    let p = policy(&c, &sym_proj, &f.host);
+
+    // Write inside symlinked project must be blocked with ProjectDirWriteBlocked.
+    assert_blocked(&write_access(&p, Path::new("inside.txt"), &sym_proj));
+    // Control: explicit write subpath and read stay allowed.
+    assert!(write_access(&p, Path::new("build/out.txt"), &sym_proj).is_allow());
+    assert!(read(&p, Path::new("inside.txt"), &sym_proj).is_allow());
+
+    // Control: when blockProjectDirWrite is false, writing inside sym-project is allowed.
+    let mut c_open = cfg(&sym_proj);
+    c_open.block_project_dir_write = Some(false);
+    let p_open = policy(&c_open, &sym_proj, &f.host);
+    assert!(write_access(&p_open, Path::new("inside.txt"), &sym_proj).is_allow());
+}
