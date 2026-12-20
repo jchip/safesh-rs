@@ -382,3 +382,32 @@ fn worktree_and_subdir_load_project_local_config() {
     assert!(run.iter().any(|c| c == "projtool"), "{run:?}");
     assert!(run.iter().any(|c| c == "subdirtool"), "{run:?}");
 }
+
+#[test]
+#[cfg(unix)] // symlinks need admin or Developer Mode on Windows
+fn gap1_symlink_dotdot_escape_is_blocked() {
+    let f = fx();
+    let proj = f.root.join("proj");
+    let proj_sub = proj.join("real_sub");
+    let outside = f.root.join("outside");
+    let outside_sub = outside.join("sub");
+    fs_err::create_dir_all(&proj_sub).unwrap();
+    fs_err::create_dir_all(&outside_sub).unwrap();
+    write(&outside.join("victim.txt"), "keep");
+    std::os::unix::fs::symlink(&outside_sub, proj.join("sublink")).unwrap();
+
+    let p = policy(&cfg(&proj), &proj, &f.host);
+    // Relative path with symlink before `..` must resolve to outside/victim.txt and ask.
+    assert_ask(&write_access(&p, Path::new("sublink/../victim.txt"), &proj));
+    // Logical symlink cwd (as after `cd sublink`) with `../victim.txt` must also ask.
+    assert_ask(&write_access(
+        &p,
+        Path::new("../victim.txt"),
+        &proj.join("sublink"),
+    ));
+    // Control: ordinary `..` inside a real project subdir stays allowed.
+    assert_allow(
+        &write_access(&p, Path::new("real_sub/../inside.txt"), &proj),
+        &proj.join("inside.txt"),
+    );
+}

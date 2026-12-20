@@ -410,6 +410,34 @@ fn resolve_dotdot_past_root_and_private_tmp_fold() {
 }
 
 #[test]
+#[cfg(unix)] // symlinks need admin or Developer Mode on Windows
+fn resolve_symlink_before_dotdot() {
+    let t = TempDir::new().unwrap();
+    let real = canon(t.path());
+    let proj = real.join("proj");
+    let outside = real.join("outside");
+    let outside_sub = outside.join("sub");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    std::fs::write(outside.join("victim.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside_sub, proj.join("sublink")).unwrap();
+
+    // `resolve_path` folds `/private/tmp` to `/tmp`, so normalize the expected path the same way.
+    let expected = resolve_path(&outside.join("victim.txt"), Path::new("/"));
+    assert_eq!(
+        resolve_path(Path::new("sublink/../victim.txt"), &proj),
+        expected
+    );
+    assert_eq!(
+        resolve_path(Path::new("../victim.txt"), &proj.join("sublink")),
+        expected
+    );
+    let expected_missing = resolve_path(&outside.join("missing.txt"), Path::new("/"));
+    let root_dotdot = PathBuf::from(format!("/..{}/sublink/../missing.txt", proj.display()));
+    assert_eq!(resolve_path(&root_dotdot, Path::new("/")), expected_missing);
+}
+
+#[test]
 #[cfg(unix)]
 fn within_root_and_trailing_slash() {
     assert!(is_path_within("/etc/hosts", "/"));

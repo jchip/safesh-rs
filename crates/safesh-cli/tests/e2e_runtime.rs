@@ -296,3 +296,39 @@ fn wrapped_safesh_is_stopped() {
     assert!(!r.stdout.contains("after"), "{}", r.stdout);
     assert_absent(&target);
 }
+
+#[test]
+#[cfg(unix)] // symlinks need admin or Developer Mode on Windows
+fn gap1_rm_through_symlink_dotdot_is_blocked() {
+    let e = Env::new();
+    let outside_sub = e.outside.join("sub");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    let victim = e.outside.join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    std::os::unix::fs::symlink(&outside_sub, e.proj.join("sublink")).unwrap();
+
+    // Pre-check blocks both direct `rm sublink/../victim.txt` and `cd sublink && rm ../victim.txt`.
+    assert_ne!(e.hook("rm sublink/../victim.txt").decision(), "allow");
+    assert_ne!(e.hook("cd sublink && rm ../victim.txt").decision(), "allow");
+
+    // Runtime gate also blocks both when pre-check defers (variable cmd / conditional cd).
+    let r1 = e.hook_run("x=$(echo rm); $x sublink/../victim.txt; echo after");
+    assert_eq!(r1.code, 126, "stdout={} stderr={}", r1.stdout, r1.stderr);
+    assert!(!r1.stdout.contains("after"), "{}", r1.stdout);
+    assert!(victim.exists(), "victim was deleted via sublink/../");
+
+    let r2 = e.hook_run("if true; then cd sublink; fi; rm ../victim.txt; echo after");
+    assert_eq!(r2.code, 126, "stdout={} stderr={}", r2.stdout, r2.stderr);
+    assert!(!r2.stdout.contains("after"), "{}", r2.stdout);
+    assert!(
+        victim.exists(),
+        "victim was deleted via cd sublink && rm .."
+    );
+
+    // Control: ordinary rm inside the project still succeeds.
+    e.write("real_sub/a.txt", "ok");
+    e.write("inside.txt", "ok");
+    let ok = e.hook_run("rm real_sub/../inside.txt");
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    assert!(!e.proj.join("inside.txt").exists());
+}

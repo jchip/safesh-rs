@@ -1,7 +1,7 @@
 //! Path expansion, containment checks and default path lists.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::host::HostEnv;
 use crate::winpath;
@@ -326,13 +326,56 @@ fn fold_private_tmp(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Strip leading `.` and `..` right after the root of an absolute path, without touching any
+/// `..` that follows a real component (which may be a symlink).
+fn strip_root_dotdot(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut seen_normal = false;
+    for c in path.components() {
+        match c {
+            Component::CurDir | Component::ParentDir if !seen_normal && out.has_root() => {}
+            Component::Normal(_) => {
+                seen_normal = true;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Absolute, `..`-normalized path with symlinks resolved for the longest existing prefix.
 /// The missing tail is appended as written. `/private/tmp` folds onto `/tmp`.
 /// Policy calls this before every path decision.
 #[must_use]
 pub fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
-    let lexical = resolve_lexical(&cwd.to_string_lossy(), &path.to_string_lossy());
-    let real = soft_canonicalize::soft_canonicalize(&lexical)
-        .map_or_else(|_| lexical.into(), clean_canonical);
+    let joined = if cfg!(windows) {
+        let p = path.to_string_lossy();
+        if winpath::is_absolute(&p) {
+            path.to_path_buf()
+        } else if p.starts_with(['/', '\\'])
+            || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+        {
+            PathBuf::from(resolve_lexical(&cwd.to_string_lossy(), &p))
+        } else {
+            cwd.join(path)
+        }
+    } else {
+        let raw = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        strip_root_dotdot(&raw)
+    };
+    let real = soft_canonicalize::soft_canonicalize(&joined).map_or_else(
+        |_| {
+            PathBuf::from(resolve_lexical(
+                &cwd.to_string_lossy(),
+                &path.to_string_lossy(),
+            ))
+        },
+        clean_canonical,
+    );
     fold_private_tmp(real)
 }
