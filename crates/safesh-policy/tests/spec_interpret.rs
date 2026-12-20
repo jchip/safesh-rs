@@ -1063,6 +1063,53 @@ fn find_ordinary_primaries_and_double_dash_inside() {
 }
 
 #[test]
+fn find_follow_symlinks_and_slash_placeholder_ask() {
+    for argv in [
+        &["find", "-L", ".", "-exec", "rm", "{}", ";"][..],
+        &["find", "-L", ".", "-delete"][..],
+        &["find", "-PL", ".", "-exec", "rm", "{}", ";"][..],
+        &["find", ".", "-follow", "-exec", "rm", "{}", ";"][..],
+    ] {
+        let items = go(argv);
+        assert!(
+            items.contains(&ask("find -L follows symlinks")),
+            "{argv:?}: {items:?}"
+        );
+    }
+    for argv in [
+        &["find", ".", "-exec", "rm", "-rf", "{}/", ";"][..],
+        &["find", ".", "-exec", "rm", "-rf", "{}/victim", ";"][..],
+    ] {
+        let items = go(argv);
+        assert!(
+            items.contains(&ask("find -exec writer traverses past {}/")),
+            "{argv:?}: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn find_follow_symlinks_read_only_and_plain_placeholder_allowed() {
+    assert_eq!(go(&["find", "-L", ".", "-name", "*.rs"]), vec![run("find")]);
+    assert_eq!(
+        go(&["find", "-L", ".", "-exec", "grep", "x", "{}", ";"]),
+        vec![run("find"), run("grep")]
+    );
+    assert_eq!(
+        go(&["find", "-L", "-P", ".", "-delete"]),
+        vec![run("find"), w(".")]
+    );
+    assert_eq!(
+        go(&["find", ".", "-exec", "rm", "-rf", "{}", ";"]),
+        vec![run("find"), run("rm"), w(".")]
+    );
+    assert_eq!(
+        go(&["find", ".", "-exec", "mv", "{}", "{}.bak", ";"]),
+        vec![run("find"), run("mv"), w("."), w(".")]
+    );
+}
+
+#[test]
 fn git_clean_writes_cwd() {
     assert_eq!(go(&["git", "clean", "-fdx"]), vec![run("git"), w(".")]);
 }

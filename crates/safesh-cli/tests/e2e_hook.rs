@@ -268,6 +268,26 @@ fn find_double_dash_and_bsd_f_outside_blocked() {
 }
 
 #[test]
+fn find_follow_symlinks_and_trailing_slash_placeholder_blocked() {
+    let e = Env::new();
+    e.write("f", "x");
+    for cmd in [
+        r"find -L . -name keep.txt -exec rm {} \;",
+        "find -L . -name keep.txt -delete",
+        r"find . -name outlink -exec rm -rf {}/ \;",
+    ] {
+        let h = e.hook(cmd);
+        assert_ne!(h.decision(), "allow", "{cmd}: {}", h.stdout);
+        assert!(h.reason().contains("BLOCKED"), "{cmd}: {}", h.reason());
+    }
+    assert_eq!(e.hook("find -L . -name f").decision(), "allow");
+    assert_eq!(
+        e.hook(r"find . -name f -exec rm -rf {} \;").decision(),
+        "allow"
+    );
+}
+
+#[test]
 fn agent_cannot_write_its_own_grants() {
     // Config and session files hold grants; a redirect into them is denied outright.
     let e = Env::new();

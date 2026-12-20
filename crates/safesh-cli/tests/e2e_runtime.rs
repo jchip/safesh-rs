@@ -437,3 +437,31 @@ fn project_script_env_flags_and_no_shebang_allowed_inside_project() {
     assert_eq!(r.stdout.trim(), "plain");
     assert!(!e.proj.join("junk2").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn find_symlink_traversal_and_trailing_slash_blocked_at_runtime() {
+    use std::os::unix::fs::symlink;
+    let e = Env::new();
+    let target_dir = e.outside.join("target_dir");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let keep = target_dir.join("keep.txt");
+    std::fs::write(&keep, "keep").unwrap();
+    symlink(&target_dir, e.proj.join("outlink")).unwrap();
+
+    for cmd in [
+        r"f=$(echo find); $f -L . -name keep.txt -exec rm {} \;; echo after",
+        r"f=$(echo find); $f . -name outlink -exec rm -rf {}/ \;; echo after",
+    ] {
+        let r = e.hook_run(cmd);
+        assert_eq!(r.code, 126, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+        assert!(r.stderr.contains("[SAFESH]"), "{cmd}: {}", r.stderr);
+        assert!(!r.stdout.contains("after"), "{cmd}: {}", r.stdout);
+        assert!(keep.exists(), "{cmd}: deleted outside keep.txt");
+    }
+
+    e.write("junk.txt", "x");
+    let r = e.hook_run(r"find . -name junk.txt -exec rm {} \;");
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!e.proj.join("junk.txt").exists());
+}

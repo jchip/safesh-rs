@@ -863,6 +863,7 @@ const FIND_F_PRIMARIES: &[&str] = &[
 
 fn find(args: &[String], out: &mut Out) -> Option<()> {
     let mut roots: Vec<String> = Vec::new();
+    let mut follow_symlinks = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -893,17 +894,24 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
         if let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) {
             let mut f_rest = None;
             let mut ok = true;
+            let mut next_follow = follow_symlinks;
             for (j, c) in body.char_indices() {
                 if c == 'f' {
                     f_rest = Some(&body[j + 1..]);
                     break;
                 }
-                if !"HLPEXdsx".contains(c) {
-                    ok = false;
-                    break;
+                match c {
+                    'L' => next_follow = true,
+                    'H' | 'P' => next_follow = false,
+                    'E' | 'X' | 'd' | 's' | 'x' => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
             if ok {
+                follow_symlinks = next_follow;
                 if let Some(rest) = f_rest {
                     if rest.is_empty() {
                         roots.push(args.get(i + 1)?.clone());
@@ -930,9 +938,14 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
         roots.push(".".to_string());
     }
     let mut deleted = false;
+    let mut exec_writer = false;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "-follow" => {
+                follow_symlinks = true;
+                i += 1;
+            }
             "-delete" => {
                 if !deleted {
                     out.write_all(&roots);
@@ -955,9 +968,13 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 }
                 let inner = run(cmd, true);
                 out.writer |= inner.writer;
+                exec_writer |= inner.writer;
                 for item in inner.items {
                     match item {
                         Item::Path { path, access } if path.contains("{}") => {
+                            if access == Access::Write && path.contains("{}/") {
+                                out.ask("find -exec writer traverses past {}/".to_string());
+                            }
                             for r in &roots {
                                 out.items.push(Item::Path {
                                     path: r.clone(),
@@ -977,6 +994,9 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
             _ if FIND_VAL.contains(&a) || (a.starts_with("-newer") && a.len() == 8) => i += 2,
             _ => i += 1,
         }
+    }
+    if follow_symlinks && (deleted || exec_writer) {
+        out.ask("find -L follows symlinks".to_string());
     }
     Some(())
 }
