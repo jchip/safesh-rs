@@ -166,7 +166,6 @@ pub struct PolicyOptions {
 pub struct Policy {
     deno: Deno,
     host: HostEnv,
-    workspace: Option<String>,
     roots: Vec<String>,
     block_project_dir_write: bool,
     /// User `permissions.write`, absolute in lexical and canonical form.
@@ -239,7 +238,6 @@ impl Policy {
         Ok(Self {
             deno,
             host: host.clone(),
-            workspace,
             roots,
             block_project_dir_write: block,
             explicit_write,
@@ -268,14 +266,8 @@ impl Policy {
     /// Port of TS `validatePath` returning a decision instead of throwing.
     #[must_use]
     pub fn check_path(&self, path: &Path, cwd: &Path, access: Access) -> Decision {
-        let expanded = expand_path(
-            &path.to_string_lossy(),
-            cwd,
-            self.workspace.as_deref(),
-            &self.host,
-        );
-        let real = resolve_path(Path::new(&expanded), cwd);
-        if is_device(Path::new(&expanded)) || is_device(&real) {
+        let real = resolve_path(path, cwd);
+        if is_device(path) || is_device(&real) {
             return Decision::Allow { resolved: real };
         }
         let state = match access {

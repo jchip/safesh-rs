@@ -332,3 +332,44 @@ fn gap1_rm_through_symlink_dotdot_is_blocked() {
     assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
     assert!(!e.proj.join("inside.txt").exists());
 }
+
+#[test]
+fn gap8_rm_literal_workspace_filename_outside_is_blocked() {
+    let e = Env::new();
+    let ws = e.proj.to_string_lossy().replace('\\', "/");
+    e.write_global_config(&format!(r#"{{"workspace":"{ws}"}}"#));
+    let victim = e.outside.join("$WORKSPACE");
+    std::fs::write(&victim, "keep").unwrap();
+
+    // Pre-check blocks deleting literal `$WORKSPACE` in `outside`.
+    let pre = e.hook(&format!("cd {} && rm '$WORKSPACE'", sh_word(&e.outside)));
+    assert_ne!(pre.decision(), "allow", "{}", pre.stdout);
+
+    // Runtime gate blocks it too when pre-check defers.
+    let r = e.hook_run(&format!(
+        "if true; then cd {}; fi; rm '$WORKSPACE'; echo after",
+        sh_word(&e.outside)
+    ));
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    assert!(victim.exists(), "literal $WORKSPACE in outside was deleted");
+
+    // Control: unquoted `~` and `$HOME` still expand normally via bash/analyzer, and project rm works.
+    std::fs::write(e.home.join("note.txt"), "hello-home\n").unwrap();
+    let r_home = e.hook_run("cat ~/note.txt && cat \"$HOME/note.txt\"");
+    assert_eq!(
+        r_home.code, 0,
+        "stdout={} stderr={}",
+        r_home.stdout, r_home.stderr
+    );
+    assert!(r_home.stdout.contains("hello-home"), "{}", r_home.stdout);
+
+    e.write("ok.txt", "ok");
+    let r_ok = e.hook_run("rm ok.txt");
+    assert_eq!(
+        r_ok.code, 0,
+        "stdout={} stderr={}",
+        r_ok.stdout, r_ok.stderr
+    );
+    assert!(!e.proj.join("ok.txt").exists());
+}

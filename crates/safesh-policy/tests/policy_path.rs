@@ -477,3 +477,38 @@ fn gap6_block_project_dir_write_on_symlinked_project() {
     let p_open = policy(&c_open, &sym_proj, &f.host);
     assert!(write_access(&p_open, Path::new("inside.txt"), &sym_proj).is_allow());
 }
+
+#[test]
+fn gap8_literal_var_and_tilde_filenames_are_not_expanded() {
+    let f = fx();
+    let proj = f.root.join("proj");
+    let outside = f.root.join("outside");
+    fs_err::create_dir_all(&proj).unwrap();
+    fs_err::create_dir_all(&outside).unwrap();
+    fs_err::create_dir_all(f.host.home.join("okdir")).unwrap();
+
+    let mut c = with_perms(cfg(&proj), |p| {
+        p.write = Some(s(&["${WORKSPACE}/sub", "~/okdir"]));
+    });
+    c.workspace = Some(proj.to_string_lossy().into_owned());
+    let p = policy(&c, &proj, &f.host);
+
+    // Literal filenames like `$WORKSPACE`, `$CWD`, `$HOME`, `~` in `outside` must NOT expand
+    // into allowed paths; they must resolve under `outside` and ask.
+    for name in ["$WORKSPACE", "${WORKSPACE}", "$CWD", "$HOME", "~", "~/x"] {
+        let d = write_access(&p, Path::new(name), &outside);
+        assert_ask(&d);
+        assert_eq!(
+            d,
+            safesh_policy::effect::Decision::Ask {
+                resolved: outside.join(name),
+                reason: safesh_policy::effect::Reason::NotAllowed,
+            }
+        );
+    }
+
+    // Control: config entries using `${WORKSPACE}` and `~` still expand, and project writes work.
+    assert!(write_access(&p, &proj.join("sub/f.txt"), &proj).is_allow());
+    assert!(write_access(&p, &f.host.home.join("okdir/f.txt"), &proj).is_allow());
+    assert!(write_access(&p, Path::new("ok.txt"), &proj).is_allow());
+}
