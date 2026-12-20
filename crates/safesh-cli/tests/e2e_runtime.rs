@@ -428,10 +428,11 @@ fn project_script_env_flags_and_no_shebang_allowed_inside_project() {
     let e = Env::new();
     e.write("junk1", "x");
     e.write("junk2", "x");
+    // Use bare `rm`: an `rm` earlier on PATH (such as a wrapper) makes hard-coded `/bin/rm` an ask by design.
     write_exec_script(
         &e,
         "ok_env_var.sh",
-        "#!/usr/bin/env -S FOO=hello bash\necho \"val=$FOO\"\n/bin/rm junk1\n",
+        "#!/usr/bin/env -S FOO=hello bash\necho \"val=$FOO\"\nrm junk1\n",
     );
     let r = e.hook_run("./ok_env_var.sh");
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
@@ -443,7 +444,7 @@ fn project_script_env_flags_and_no_shebang_allowed_inside_project() {
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
     assert_eq!(r.stdout.trim(), "clean");
 
-    write_exec_script(&e, "ok_noshebang.sh", "echo plain\n/bin/rm junk2\n");
+    write_exec_script(&e, "ok_noshebang.sh", "echo plain\nrm junk2\n");
     let r = e.hook_run("./ok_noshebang.sh");
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
     assert_eq!(r.stdout.trim(), "plain");
