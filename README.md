@@ -102,16 +102,18 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 
 ### Approval channels
 
-When a command needs your approval, safesh shows the prompt on every available channel at once. Answer on any one of them, and the prompt closes on all the others.
+When a command needs your approval, safesh shows the prompt on every available channel at once. The tmux popup is the one exception, see below. Answer on any one of them, and the prompt closes on all the others.
 
 | Channel | Shows when |
 |---|---|
 | `dashboard` | the `safesh-dash` desktop app runs |
 | `tui` | the `safesh-tui` terminal app runs |
 | `toa` | the agent runs in a TOA terminal |
-| `tmux` | the agent's pane is in an attached tmux session |
+| `tmux` | the agent's pane is in an attached tmux session, and neither `dashboard` nor `gui` shows the prompt |
 | `gui` | a desktop is on screen and `safesh-dash` is not running |
 
+- The tmux popup is a fallback. When `safesh-dash` or a desktop dialog shows the prompt, the popup stays away, so it doesn't cover the agent's pane. Over SSH with no dashboard, tmux is the channel.
+- If the dashboard or dialog gives up early with no answer, the tmux popup shows then. That happens when the dashboard window closes or the dialog can't start. A prompt that simply times out there doesn't move to tmux.
 - `approval.channels` lists the channels that may show a prompt. The default is all of them. An empty list means the text menu only.
 - The tmux popup and the desktop dialog show one prompt at a time per machine, in arrival order. The dashboards and TOA show every waiting prompt at once.
 - With no answer, the agent gets the text menu, as before.
@@ -156,7 +158,7 @@ The install puts it in `~/.cargo/bin`. Run the same install again to update it.
 
 On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.app`, so Spotlight and Launchpad can start it. The bundle runs the installed binary, so a later `cargo install` updates it too. The app sets its own Dock icon however it is started.
 
-- While it runs, every prompt shows there (channel `dashboard`), along with the other available channels except the desktop dialog.
+- While it runs, every prompt shows there (channel `dashboard`), along with the other available channels except the desktop dialog and the tmux popup.
 - On macOS and Linux the hook hands the prompt over the dash's Unix socket and waits there for the answer, so it shows at once. If the hook can't connect, it uses files that the dash checks every 200ms. Windows always uses the files.
 - The first tab, **All sessions**, lists every waiting prompt, grouped by agent session. Double-click a prompt, or select it with the arrow keys and press Enter, to open its review screen. Answering goes back to the list. So does **Back** or Esc, without an answer.
 - Each session also has its own tab, labeled with its tmux pane or directory and the start of its session id. In a session tab, prompts queue oldest first and the top one is open. Click another in the list, or use the arrow keys, to look at it. When a session tab has nothing left waiting, it moves to a tab that does.
@@ -168,7 +170,7 @@ On macOS, `scripts/install-dash-app.sh` also builds `~/Applications/SafeshDash.a
 - The window comes to the front when a prompt arrives, and the chime plays. The app plays the global `approval.sound`; project configs don't change it.
 - With a custom `approval.channels` list, add `"dashboard"` to use it.
 - It detaches from the shell, so the command returns at once. Pass `--foreground` to keep it attached and see its errors.
-- Only one copy runs at a time. Closing the window drops its waiting prompts. They stay on the other channels.
+- Only one copy runs at a time. Closing the window drops its waiting prompts. They stay on the other channels, and the tmux popup shows them.
 - macOS is the tested platform.
 
 ### Terminal dashboard

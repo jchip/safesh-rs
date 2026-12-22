@@ -4,8 +4,8 @@ Status: built, 2026-12-07. Steps 1-6 done. The step 4 manual run used `safesh ap
 
 ## Goal
 
-A prompt shows on every available channel at once. The first answer from any channel wins,
-and every other channel is dismissed. This covers safesh's own prompts and Claude Code's
+A prompt shows on every available channel at once, except that tmux is a fallback (see the
+table). The first answer from any channel wins, and every other channel is dismissed. This covers safesh's own prompts and Claude Code's
 permission prompts (the `PermissionRequest` hook).
 
 Which channels show:
@@ -15,11 +15,11 @@ Which channels show:
 | `dashboard` | the `safesh-dash` GUI app runs |
 | `tui` | the new `safesh-tui` terminal app runs |
 | `toa` | the agent runs in a TOA terminal |
-| `tmux` | the agent's pane is in an attached tmux session |
+| `tmux` | the agent's pane is in an attached tmux session, and neither `dashboard` nor `gui` shows |
 | `gui` | a desktop is on screen and the GUI dash is **not** running |
 
-A running TUI dash does not hide `gui`. Only channels named in `approval.channels` are used,
-so a custom list uses `tui` only if it names it. `tui` joins the default list after `dashboard`.
+A running TUI dash does not hide `gui` or `tmux`. Only channels named in `approval.channels`
+are used, so a custom list uses `tui` only if it names it. `tui` joins the default list after `dashboard`.
 
 ## Decisions
 
@@ -31,8 +31,18 @@ so a custom list uses `tui` only if it names it. `tui` joins the default list af
   protocol in its own dir, `<state>/approvals-tui/`: `app.lock`, `dash.sock` and the
   prompt and answer files.
 - Modal channels (`tmux`, `gui`) still take the machine-wide prompt queue, once per prompt.
-  Both show at the same time while that prompt holds the turn.
+  Since tmux is held back while `gui` shows, they no longer show together.
 - The hook plays its chime only when no shown channel plays its own sound (the GUI dash).
+- tmux is held back while `dashboard` or `gui` shows the prompt (owner, 2026-12-21). The popup
+  would only cover the agent's pane. "`gui` shows" uses `Gui::available`, the same desktop
+  check the dialog uses, and only when `gui` is in `approval.channels`. With no desktop, such
+  as SSH only, and no GUI dash, tmux shows as before.
+- A held-back tmux comes back when that channel fails. Failed means it returned no answer
+  before its deadline, with nothing cancelling it: the dash closed the prompt or quit, or the
+  dialog couldn't start. tmux then waits for the prompt queue and gets the full show time. A
+  plain timeout is not a failure, so tmux doesn't show after it.
+- Known gap: a GUI dash that holds its lock but hangs counts as running. tmux stays away until
+  the prompt times out.
 
 ## Dismissing the other channels
 
