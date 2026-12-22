@@ -1,7 +1,7 @@
 //! Ask the user directly for an approval: tmux popup or desktop dialog (osascript, zenity or
 //! kdialog, or a Windows Forms dialog run by `powershell.exe` on Windows), the `safesh-dash` or
 //! `safesh-tui` app, or TOA. A prompt shows on every available channel at once, and the first
-//! answer wins.
+//! answer wins. The tmux popup is held back while the desktop dashboard or dialog shows it.
 //!
 //! A channel either returns the user's choice or `None`. `None` means the caller falls back to
 //! the text menu. It never means allow.
@@ -223,8 +223,9 @@ pub fn end_fields(pending: &str, request: &Request, choice: Option<Choice>) -> s
     })
 }
 
-/// Shows the prompt on every available channel in `order` at once. The first answer wins, and
-/// the other channels close the prompt. `sound` plays when the prompt first shows, then every
+/// Shows the prompt on every available channel in `order` at once, except the tmux popup while
+/// the desktop dashboard or dialog shows it. The first answer wins, and the other channels
+/// close the prompt. `sound` plays when the prompt first shows, then every
 /// 5 seconds for up to 30 seconds, until the call returns. Setting `stop` ends the call with no
 /// answer.
 #[must_use]
@@ -263,7 +264,7 @@ impl Shared {
         }
     }
 
-    fn ask(&self, ch: &dyn Channel, deadline: Instant) -> Option<Choice> {
+    fn ask(&self, ch: &dyn Channel, deadline: Instant) -> Done {
         let name = ch.name();
         crate::trace::event("approval.ask", serde_json::json!({ "channel": name }));
         let choice = ch.ask(&self.env, &self.prompt, deadline, &self.cancel);
@@ -273,8 +274,68 @@ impl Shared {
             "approval.no_answer"
         };
         crate::trace::event(ev, serde_json::json!({ "channel": name }));
-        choice
+        Done {
+            name,
+            choice,
+            failed: choice.is_none()
+                && Instant::now() < deadline
+                && !self.cancel.load(Ordering::Relaxed),
+        }
     }
+}
+
+/// One channel's result in `ask_with`.
+struct Done {
+    name: &'static str,
+    choice: Option<Choice>,
+    /// No answer before the deadline, and nothing cancelled it: the app closed the prompt, or
+    /// the dialog could not start.
+    failed: bool,
+}
+
+/// While the desktop dashboard or a desktop dialog shows the prompt, the tmux popup is held
+/// back. It would only cover the agent's pane.
+fn holds_back_tmux(name: &str) -> bool {
+    name == "dashboard" || name == "gui"
+}
+
+/// Modal channels (desktop dialog, tmux popup) collide when two prompts are on screen, so
+/// they wait for this machine's prompt queue. Then the ones given show this prompt together.
+fn spawn_modal(
+    shared: &Arc<Shared>,
+    modal: Vec<Arc<dyn Channel>>,
+    timing: Timing,
+    tx: &mpsc::Sender<Done>,
+) {
+    let (shared, tx) = (Arc::clone(shared), tx.clone());
+    std::thread::spawn(move || {
+        crate::trace::step("waiting for the prompt queue");
+        let s = &shared;
+        let turn =
+            files::Queue::wait_turn(&s.env.state_dir, &s.prompt.id, timing.give_up_at, &s.cancel);
+        if turn.is_none() {
+            crate::trace::event("approval.queue_busy", serde_json::json!({}));
+            for ch in &modal {
+                let _ = tx.send(Done {
+                    name: ch.name(),
+                    choice: None,
+                    failed: false,
+                });
+            }
+            return;
+        }
+        let deadline = (Instant::now() + timing.show).min(timing.give_up_at);
+        s.start_chime();
+        std::thread::scope(|scope| {
+            for ch in &modal {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let _ = tx.send(s.ask(ch.as_ref(), deadline));
+                });
+            }
+        });
+        drop(turn);
+    });
 }
 
 /// Like `ask_user`, with the channels given. Tests pass fakes here.
@@ -299,6 +360,12 @@ pub fn ask_with(
     if shown.iter().any(|c| c.name() == "dashboard") {
         shown.retain(|c| c.name() != "gui");
     }
+    // tmux waits in reserve. It shows if every channel that held it back fails.
+    let mut held: Vec<Arc<dyn Channel>> = Vec::new();
+    let mut holders = shown.iter().filter(|c| holds_back_tmux(c.name())).count();
+    if holders > 0 {
+        (held, shown) = shown.into_iter().partition(|c| c.name() == "tmux");
+    }
     if shown.is_empty() {
         return None;
     }
@@ -321,7 +388,7 @@ pub fn ask_with(
     });
     let mut left = shown.len();
     let (modal, free): (Vec<_>, Vec<_>) = shown.into_iter().partition(|c| c.is_modal());
-    let (tx, rx) = mpsc::channel::<Option<Choice>>();
+    let (tx, rx) = mpsc::channel::<Done>();
 
     // Non-modal channels (dashboards, TOA) queue prompts themselves, so they show at once.
     for ch in free {
@@ -332,52 +399,31 @@ pub fn ask_with(
             let _ = tx.send(shared.ask(ch.as_ref(), deadline));
         });
     }
-    // Modal channels (desktop dialog, tmux popup) collide when two prompts are on screen, so
-    // they wait for this machine's prompt queue. Then they all show this prompt together.
     if !modal.is_empty() {
-        let (shared, tx) = (Arc::clone(&shared), tx.clone());
-        std::thread::spawn(move || {
-            crate::trace::step("waiting for the prompt queue");
-            let s = &shared;
-            let turn = files::Queue::wait_turn(
-                &s.env.state_dir,
-                &s.prompt.id,
-                timing.give_up_at,
-                &s.cancel,
-            );
-            if turn.is_none() {
-                crate::trace::event("approval.queue_busy", serde_json::json!({}));
-                for _ in &modal {
-                    let _ = tx.send(None);
-                }
-                return;
-            }
-            let deadline = (Instant::now() + timing.show).min(timing.give_up_at);
-            s.start_chime();
-            std::thread::scope(|scope| {
-                for ch in &modal {
-                    let tx = tx.clone();
-                    scope.spawn(move || {
-                        let _ = tx.send(s.ask(ch.as_ref(), deadline));
-                    });
-                }
-            });
-            drop(turn);
-        });
+        spawn_modal(&shared, modal, timing, &tx);
     }
-    drop(tx);
 
     let mut answer = None;
     while left > 0 && answer.is_none() {
         match rx.recv_timeout(POLL) {
-            Ok(choice) => {
+            Ok(done) => {
                 left -= 1;
-                answer = choice;
+                answer = done.choice;
+                if holds_back_tmux(done.name) {
+                    holders -= 1;
+                    // A failed dashboard or dialog must not leave the prompt on no channel.
+                    if done.failed && holders == 0 && !held.is_empty() {
+                        crate::trace::step(format!("{} failed, showing tmux", done.name));
+                        left += held.len();
+                        spawn_modal(&shared, std::mem::take(&mut held), timing, &tx);
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) => {}
             Err(_) => break,
         }
     }
+    drop(tx);
     // Take the prompt off every other channel, and give them a moment to do it before the
     // caller moves on or the process exits.
     shared.cancel.store(true, Ordering::Relaxed);
@@ -497,13 +543,28 @@ mod fanout_tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
-    /// Answers `answer` after `after`, else waits until cancelled or the deadline passes.
+    /// Answers `answer` after `after`, or fails after `fails`, else waits until cancelled or
+    /// the deadline passes.
     struct Fake {
         name: &'static str,
         modal: bool,
         chimes: bool,
+        available: bool,
         answer: Option<(Duration, Choice)>,
+        fails: Option<Duration>,
         log: Log,
+    }
+
+    fn new_fake(name: &'static str, modal: bool, log: &Log) -> Fake {
+        Fake {
+            name,
+            modal,
+            chimes: name != "dashboard",
+            available: true,
+            answer: None,
+            fails: None,
+            log: Arc::clone(log),
+        }
     }
 
     fn fake(
@@ -513,17 +574,31 @@ mod fanout_tests {
         log: &Log,
     ) -> Arc<dyn Channel> {
         Arc::new(Fake {
-            name,
-            modal,
-            chimes: name != "dashboard",
             answer: answer.map(|(ms, c)| (Duration::from_millis(ms), c)),
-            log: Arc::clone(log),
+            ..new_fake(name, modal, log)
+        })
+    }
+
+    /// Shows the prompt, then gives up with no answer after `ms`, long before its deadline:
+    /// an app that closed the prompt or a dialog that could not start.
+    fn failing(name: &'static str, modal: bool, ms: u64, log: &Log) -> Arc<dyn Channel> {
+        Arc::new(Fake {
+            fails: Some(Duration::from_millis(ms)),
+            ..new_fake(name, modal, log)
+        })
+    }
+
+    /// Not available, like the desktop dialog with no desktop on screen.
+    fn unavailable(name: &'static str, modal: bool, log: &Log) -> Arc<dyn Channel> {
+        Arc::new(Fake {
+            available: false,
+            ..new_fake(name, modal, log)
         })
     }
 
     impl Channel for Fake {
         fn available(&self, _: &Env) -> bool {
-            true
+            self.available
         }
         fn is_modal(&self) -> bool {
             self.modal
@@ -560,6 +635,12 @@ mod fanout_tests {
                     && start.elapsed() >= after
                 {
                     return Some(c);
+                }
+                if let Some(after) = self.fails
+                    && start.elapsed() >= after
+                {
+                    log(format!("{} failed", self.name));
+                    return None;
                 }
                 if cancel.load(Ordering::Relaxed) {
                     log(format!("{} closed", self.name));
@@ -622,7 +703,7 @@ mod fanout_tests {
     fn every_channel_shows_and_the_first_answer_closes_the_rest() {
         let log = Log::default();
         let channels = [
-            fake("dashboard", false, None, &log),
+            fake("toa", false, None, &log),
             fake("tui", false, Some((150, Choice::Session)), &log),
             fake("tmux", true, None, &log),
         ];
@@ -635,27 +716,123 @@ mod fanout_tests {
         assert_eq!(
             sorted(&log),
             [
-                "dashboard closed",
-                "dashboard shown",
                 "tmux closed",
                 "tmux shown turn=true",
+                "toa closed",
+                "toa shown",
                 "tui shown",
             ]
         );
     }
 
     #[test]
-    fn modal_channels_show_together_holding_the_turn() {
+    fn tmux_is_held_back_while_the_dashboard_runs() {
         let log = Log::default();
         let channels = [
+            fake("dashboard", false, Some((150, Choice::Once)), &log),
+            fake("tui", false, None, &log),
             fake("tmux", true, None, &log),
-            fake("gui", true, Some((100, Choice::Deny)), &log),
+        ];
+        assert_eq!(run(&channels, &AtomicBool::new(false)), Some(Choice::Once));
+        assert_eq!(sorted(&log), ["dashboard shown", "tui closed", "tui shown"]);
+    }
+
+    #[test]
+    fn tmux_is_held_back_while_a_desktop_dialog_shows() {
+        let log = Log::default();
+        let channels = [
+            fake("toa", false, None, &log),
+            fake("tmux", true, None, &log),
+            fake("gui", true, Some((150, Choice::Deny)), &log),
         ];
         assert_eq!(run(&channels, &AtomicBool::new(false)), Some(Choice::Deny));
         assert_eq!(
             sorted(&log),
-            ["gui shown turn=true", "tmux closed", "tmux shown turn=true"]
+            ["gui shown turn=true", "toa closed", "toa shown"]
         );
+    }
+
+    #[test]
+    fn tmux_shows_when_no_dashboard_runs_and_no_dialog_can_show() {
+        let log = Log::default();
+        let channels = [
+            unavailable("dashboard", false, &log),
+            fake("toa", false, None, &log),
+            fake("tmux", true, Some((150, Choice::Project)), &log),
+            unavailable("gui", true, &log),
+        ];
+        assert_eq!(
+            run(&channels, &AtomicBool::new(false)),
+            Some(Choice::Project)
+        );
+        assert_eq!(
+            sorted(&log),
+            ["tmux shown turn=true", "toa closed", "toa shown"]
+        );
+    }
+
+    /// The log in arrival order, so a test can see what showed after what.
+    fn in_order(log: &Log) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn tmux_comes_back_when_the_dashboard_fails() {
+        let log = Log::default();
+        let channels = [
+            failing("dashboard", false, 100, &log),
+            fake("tmux", true, Some((100, Choice::Session)), &log),
+        ];
+        assert_eq!(
+            run(&channels, &AtomicBool::new(false)),
+            Some(Choice::Session)
+        );
+        assert_eq!(
+            in_order(&log),
+            [
+                "dashboard shown",
+                "dashboard failed",
+                "tmux shown turn=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn tmux_comes_back_when_the_desktop_dialog_fails() {
+        let log = Log::default();
+        let channels = [
+            fake("tmux", true, Some((100, Choice::Once)), &log),
+            failing("gui", true, 100, &log),
+        ];
+        assert_eq!(run(&channels, &AtomicBool::new(false)), Some(Choice::Once));
+        assert_eq!(
+            in_order(&log),
+            ["gui shown turn=true", "gui failed", "tmux shown turn=true"]
+        );
+    }
+
+    #[test]
+    fn tmux_stays_away_when_the_dashboard_only_times_out() {
+        let log = Log::default();
+        let dir = tempfile::tempdir().unwrap();
+        let t = Timing {
+            show: Duration::from_millis(200),
+            give_up_at: Instant::now() + Duration::from_secs(5),
+        };
+        let channels = [
+            fake("dashboard", false, None, &log),
+            fake("tmux", true, Some((50, Choice::Once)), &log),
+        ];
+        let got = ask_with(
+            &channels,
+            &env(&dir),
+            &prompt("timeout-1"),
+            t,
+            &Sound::On(false),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(got, None);
+        assert_eq!(in_order(&log), ["dashboard shown"]);
     }
 
     #[test]
@@ -704,7 +881,7 @@ mod fanout_tests {
     fn stop_closes_every_channel() {
         let log = Log::default();
         let channels = [
-            fake("dashboard", false, None, &log),
+            fake("tui", false, None, &log),
             fake("tmux", true, None, &log),
         ];
         let stop = Arc::new(AtomicBool::new(false));
@@ -720,10 +897,10 @@ mod fanout_tests {
         assert_eq!(
             sorted(&log),
             [
-                "dashboard closed",
-                "dashboard shown",
                 "tmux closed",
                 "tmux shown turn=true",
+                "tui closed",
+                "tui shown",
             ]
         );
     }
@@ -817,7 +994,7 @@ mod fanout_tests {
     fn no_chime_when_off_or_the_dashboard_plays_its_own() {
         assert_eq!(chime_log(&Sound::On(false), &["tmux"]), "");
         assert_eq!(
-            chime_log(&Sound::File("/x/ding.oga".into()), &["dashboard", "tmux"]),
+            chime_log(&Sound::File("/x/ding.oga".into()), &["dashboard", "tui"]),
             ""
         );
     }
