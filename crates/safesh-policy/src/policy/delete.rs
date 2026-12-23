@@ -42,7 +42,11 @@ impl DeleteRules {
         if let Some(dir) = &config.workspace_dir {
             work.extend(canonical(vec![resolve_workspace(dir, cwd, host)]));
         }
-        let keep = [&home[..], &work, &temp].concat();
+        let mut keep = [&home[..], &work, &temp].concat();
+        // Git Bash's `/` is its install dir, so `rm -rf /` names that.
+        if cfg!(windows) {
+            keep.extend(crate::winpath::mounts().root.clone());
+        }
         let mut allowed = [&work[..], &temp, explicit_write].concat();
         // A workspace or write path as wide as home does not make all of home safe to delete.
         allowed.retain(|dir| !home.iter().any(|h| is_path_within(h, dir)));

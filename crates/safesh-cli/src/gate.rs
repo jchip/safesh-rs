@@ -463,12 +463,15 @@ mod tests {
         host.home = dir.path().join("home");
         host.tmpdir = Some(dir.path().join("tmp"));
         host.state_dir = dir.path().join("state");
+        // Not `/bin/rm`: on Windows that is not an absolute path.
+        let rm = dir.path().join("rm");
+        std::fs::write(&rm, "").unwrap();
         let ctx = Context::load_granted(host, &project, None, |c| {
             c.permissions
                 .get_or_insert_with(Default::default)
                 .run
                 .get_or_insert_with(Vec::new)
-                .push("/bin/rm".into());
+                .push(rm.to_string_lossy().into_owned());
         })
         .unwrap();
         let gate = PolicyGate::new(ctx, Some("script-1".into()), false);
@@ -477,7 +480,7 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         let req = ExecRequest {
-            program: Path::new("/bin/rm"),
+            program: &rm,
             argv,
             cwd: &project,
         };
