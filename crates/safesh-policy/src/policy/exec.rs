@@ -39,6 +39,18 @@ impl Problem {
     }
 }
 
+fn path_problem(decision: Decision, access: Access) -> Option<Problem> {
+    let path = match &decision {
+        Decision::Allow { .. } => return None,
+        Decision::Ask { resolved, .. } | Decision::Deny { resolved, .. } => resolved.clone(),
+    };
+    Some(Problem::Path {
+        path,
+        access,
+        decision,
+    })
+}
+
 impl Policy {
     /// Decides one exec. `program` is the path the shell resolved, when known; it replaces
     /// `argv[0]` for the outer run check (D2). An empty result means allowed.
@@ -80,18 +92,11 @@ impl Policy {
                 }
                 Item::Path { path, access } => {
                     let decision = self.check_path(Path::new(&path), cwd, access);
-                    if !decision.is_allow() {
-                        let resolved = match &decision {
-                            Decision::Allow { resolved }
-                            | Decision::Ask { resolved, .. }
-                            | Decision::Deny { resolved, .. } => resolved.clone(),
-                        };
-                        problems.push(Problem::Path {
-                            path: resolved,
-                            access,
-                            decision,
-                        });
-                    }
+                    problems.extend(path_problem(decision, access));
+                }
+                Item::Delete { path, filtered } => {
+                    let decision = self.check_delete(Path::new(&path), cwd, filtered);
+                    problems.extend(path_problem(decision, Access::Write));
                 }
                 Item::Ask(reason) => problems.push(Problem::Ask(reason)),
             }

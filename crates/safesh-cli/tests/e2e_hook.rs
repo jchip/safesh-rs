@@ -147,6 +147,52 @@ fn rm_and_mv_inside_project_allowed() {
 }
 
 #[test]
+fn dangerous_deletes_are_denied_before_and_during_the_run() {
+    let e = Env::new();
+    std::fs::write(e.home.join("keep"), "x").unwrap();
+    e.write("keep", "x");
+    let proj = sh_word(&e.proj);
+    for script in [
+        "rm -rf /",
+        "rm -rf ~",
+        "rm -rf \"$HOME\"",
+        "rm -rf ..",
+        "find . -delete",
+        "mv ~ /tmp/safesh-e2e-moved",
+        &format!("rm -rf {proj}"),
+    ] {
+        let h = e.hook(script);
+        assert_ne!(h.decision(), "allow", "{script}: {}", h.stdout);
+        // Denied outright: there is nothing to approve.
+        assert!(
+            h.reason().contains("removes a protected directory"),
+            "{script}: {}",
+            h.reason()
+        );
+        assert!(!h.reason().contains("--id="), "{script}: {}", h.reason());
+    }
+    // The pre-check can't see these paths, so the runtime gate must stop them.
+    for script in [
+        "d=$(echo \"$HOME\"); rm -rf \"$d\"; echo after".to_string(),
+        format!("d=$(echo {proj}); rm -rf \"$d\"; echo after"),
+        // Expands to the project and home.
+        "rm -rf ../*; echo after".to_string(),
+        "rm -rf \"$TMPDIR\"; echo after".to_string(),
+    ] {
+        let r = e.hook_run(&script);
+        assert_eq!(r.code, 126, "{script}: {} {}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("removes a protected directory"),
+            "{}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("after"), "{}", r.stdout);
+    }
+    assert!(e.home.join("keep").exists());
+    assert!(e.proj.join("keep").exists());
+}
+
+#[test]
 fn mv_to_outside_asks() {
     let e = Env::new();
     e.write("f", "x");

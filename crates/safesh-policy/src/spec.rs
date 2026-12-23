@@ -11,6 +11,8 @@ pub enum Item {
     Run(String),
     /// A path argument, relative to the exec cwd unless absolute.
     Path { path: String, access: Access },
+    /// A path to delete, or to move away. `filtered` means only some files below it go, as in `find . -name x -delete`.
+    Delete { path: String, filtered: bool },
     /// Must ask whatever the lists say. Holds a short reason for the prompt.
     Ask(String),
 }
@@ -40,6 +42,21 @@ impl Out {
     fn write_all(&mut self, paths: &[String]) {
         for p in paths {
             self.write(p.clone());
+        }
+    }
+
+    fn delete(&mut self, path: impl Into<String>, filtered: bool) {
+        self.items.push(Item::Delete {
+            path: path.into(),
+            filtered,
+        });
+        self.writer = true;
+    }
+
+    /// Whole paths that go away.
+    fn delete_all(&mut self, paths: &[String]) {
+        for p in paths {
+            self.delete(p.clone(), false);
         }
     }
 
@@ -356,7 +373,11 @@ fn all_operands(name: &str, args: &[String], out: &mut Out) -> Option<()> {
     let p = parse(args, &syn_all(name))?;
     out.writer = true;
     for o in p.operands {
-        out.write(o);
+        if matches!(name, "rm" | "shred") {
+            out.delete(o, false);
+        } else {
+            out.write(o);
+        }
     }
     Some(())
 }
@@ -385,7 +406,7 @@ fn to_dest(name: &str, args: &[String], out: &mut Out) -> Option<()> {
     } else if let Some(t) = p.last(&["-t", "--target-directory"]) {
         out.write(t);
         if name == "mv" {
-            out.write_all(ops);
+            out.delete_all(ops);
         }
     } else if name == "ln" {
         match ops.len() {
@@ -396,7 +417,8 @@ fn to_dest(name: &str, args: &[String], out: &mut Out) -> Option<()> {
     } else if ops.len() < 2 {
         return None;
     } else if name == "mv" {
-        out.write_all(ops);
+        out.delete_all(&ops[..ops.len() - 1]);
+        out.write(ops[ops.len() - 1].clone());
     } else {
         out.write(ops[ops.len() - 1].clone());
     }
@@ -938,8 +960,77 @@ fn find_roots(args: &[String]) -> Option<(Vec<String>, bool, usize)> {
     Some((roots, follow_symlinks, i))
 }
 
+/// `find` tests that pick some files out of a tree. `-type` and the depth options don't count:
+/// `find . -type f -delete` still empties the tree.
+const FIND_FILTERS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-lname",
+    "-ilname",
+    "-mtime",
+    "-atime",
+    "-ctime",
+    "-mmin",
+    "-amin",
+    "-cmin",
+    "-newer",
+    "-size",
+    "-samefile",
+    "-inum",
+];
+
+/// Whether the tests before a delete action limit it to some files. A negated test, a bare `*`
+/// pattern and a top-level `-o` don't.
+fn find_filters(tests: &[String]) -> bool {
+    let mut filtered = false;
+    let mut negate = false;
+    // One entry per open paren: whether that group is negated.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < tests.len() {
+        let t = tests[i].as_str();
+        i += 1;
+        match t {
+            "!" | "-not" => {
+                negate = true;
+                continue;
+            }
+            "(" => groups.push(negate),
+            ")" => {
+                groups.pop();
+            }
+            "-o" | "-or" | "," if groups.is_empty() => return false,
+            // The command's own arguments are not tests.
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                while i < tests.len() && !matches!(tests[i].as_str(), ";" | "+") {
+                    i += 1;
+                }
+            }
+            "-empty" => filtered |= !negate && !groups.contains(&true),
+            _ if FIND_VAL.contains(&t) || (t.starts_with("-newer") && t.len() == 8) => {
+                let narrow = tests
+                    .get(i)
+                    .is_some_and(|v| v.chars().any(|c| !"*?./".contains(c)));
+                let filter = FIND_FILTERS.contains(&t) || t.starts_with("-newer");
+                filtered |= filter && narrow && !negate && !groups.contains(&true);
+                i += 1;
+            }
+            _ => {}
+        }
+        negate = false;
+    }
+    filtered
+}
+
 fn find(args: &[String], out: &mut Out) -> Option<()> {
-    let (roots, mut follow_symlinks, mut i) = find_roots(args)?;
+    let (roots, mut follow_symlinks, start) = find_roots(args)?;
+    let mut i = start;
     let mut deleted = false;
     let mut exec_writer = false;
     while i < args.len() {
@@ -951,7 +1042,10 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
             }
             "-delete" => {
                 if !deleted {
-                    out.write_all(&roots);
+                    let filtered = find_filters(&args[start..i]);
+                    for r in &roots {
+                        out.delete(r.clone(), filtered);
+                    }
                     deleted = true;
                 }
                 i += 1;
@@ -987,7 +1081,16 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                                 });
                             }
                         }
-                        Item::Path { path, .. }
+                        Item::Delete { path, .. } if path.contains("{}") => {
+                            if path.contains("{}/") {
+                                out.ask("find -exec writer traverses past {}/".to_string());
+                            }
+                            let filtered = find_filters(&args[start..i]);
+                            for r in &roots {
+                                out.delete(r.clone(), filtered);
+                            }
+                        }
+                        Item::Path { path, .. } | Item::Delete { path, .. }
                             if execdir && !crate::paths::is_absolute_str(&path) =>
                         {
                             if !asked_rel {
@@ -1069,7 +1172,7 @@ fn env(args: &[String], out: &mut Out) -> Option<()> {
     let mut inner = run(rest, true);
     if let Some(dir) = p.last(&["-C", "--chdir"]) {
         for item in &mut inner.items {
-            if let Item::Path { path, .. } = item {
+            if let Item::Path { path, .. } | Item::Delete { path, .. } = item {
                 *path = join(dir, path);
             }
         }
@@ -1148,7 +1251,9 @@ fn xargs(args: &[String], out: &mut Out) -> Option<()> {
     };
     let mut inner = run(&cmd, true);
     if inner.writer {
-        inner.items.retain(|i| !matches!(i, Item::Path { .. }));
+        inner
+            .items
+            .retain(|i| !matches!(i, Item::Path { .. } | Item::Delete { .. }));
         inner.items.push(Item::Ask(format!(
             "xargs {}: paths come from input",
             base(&cmd[0])

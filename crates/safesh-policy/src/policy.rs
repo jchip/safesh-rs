@@ -5,6 +5,7 @@
 //! program (D2) instead of matching by basename.
 
 mod commands;
+mod delete;
 mod exec;
 mod load;
 mod sys;
@@ -170,6 +171,7 @@ pub struct Policy {
     block_project_dir_write: bool,
     /// User `permissions.write`, absolute in lexical and canonical form.
     explicit_write: Vec<String>,
+    delete: delete::DeleteRules,
     /// `permissions.run`, including session grants, for exact-string matches.
     run_set: BTreeSet<String>,
     allow_project_commands: bool,
@@ -234,9 +236,12 @@ impl Policy {
         let deno = Deno::new(&lists, host, cwd)?;
         let explicit_write = with_canonical(&abs(perms.write.as_deref().unwrap_or_default()));
         let roots = with_canonical(&abs(&roots));
+        let delete =
+            delete::DeleteRules::new(config, cwd, host, &roots, &explicit_write, lists.deny_write);
 
         Ok(Self {
             deno,
+            delete,
             host: host.clone(),
             roots,
             block_project_dir_write: block,
@@ -270,6 +275,11 @@ impl Policy {
         if is_device(path) || is_device(&real) {
             return Decision::Allow { resolved: real };
         }
+        self.check_resolved(real, cwd, access)
+    }
+
+    /// Decides a path already made absolute and free of symlinks.
+    fn check_resolved(&self, real: PathBuf, cwd: &Path, access: Access) -> Decision {
         let state = match access {
             Access::Read => self.deno.query_read(&real),
             Access::Write => self.deno.query_write(&real),

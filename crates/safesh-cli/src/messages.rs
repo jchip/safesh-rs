@@ -2,6 +2,10 @@
 
 use std::fmt::Write as _;
 
+/// Why a delete or move is refused outright. Goes in [`denied`].
+pub const DANGEROUS_DELETE: &str = "removes a protected directory: /, home, a workspace root, \
+    the temp dir, a system dir, or one that holds a protected path";
+
 /// A command that needs approval, with the retry menu.
 pub fn blocked(commands: &[String], pending_id: &str, reasons: &[String]) -> String {
     let mut msg = safesh_hooks::blocked_message(commands, pending_id);

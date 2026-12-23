@@ -365,8 +365,21 @@ impl Blocked {
     }
 }
 
+fn is_dangerous_delete(d: &Decision) -> bool {
+    matches!(
+        d,
+        Decision::Deny {
+            reason: Reason::DangerousDelete,
+            ..
+        }
+    )
+}
+
 fn hard_reason(p: &Problem) -> &str {
     match p {
+        Problem::Path { decision, .. } if is_dangerous_delete(decision) => {
+            messages::DANGEROUS_DELETE
+        }
         Problem::Run {
             decision:
                 Decision::Deny {
@@ -385,7 +398,13 @@ fn hard_reason(p: &Problem) -> &str {
 /// Writes a pending approval and returns the deny text.
 fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked {
     if let Some((what, p)) = ev.problems.iter().find(|(_, p)| p.is_hard()) {
-        return Blocked::text(messages::denied(what, &[hard_reason(p).to_string()]));
+        let what = match p {
+            Problem::Path { path, decision, .. } if is_dangerous_delete(decision) => {
+                format!("{what} {}", path.display())
+            }
+            _ => what.clone(),
+        };
+        return Blocked::text(messages::denied(&what, &[hard_reason(p).to_string()]));
     }
     let cwd = ctx.base_cwd.to_string_lossy().into_owned();
     let paths_only = ev

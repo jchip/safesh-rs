@@ -19,6 +19,22 @@ fn w(p: &str) -> Item {
     }
 }
 
+/// A whole path deleted.
+fn d(p: &str) -> Item {
+    Item::Delete {
+        path: p.to_string(),
+        filtered: false,
+    }
+}
+
+/// Some files below a path deleted.
+fn df(p: &str) -> Item {
+    Item::Delete {
+        path: p.to_string(),
+        filtered: true,
+    }
+}
+
 fn r(p: &str) -> Item {
     Item::Path {
         path: p.to_string(),
@@ -44,7 +60,7 @@ fn unknown_command_is_run_only() {
 
 #[test]
 fn run_keeps_program_as_written_and_matches_by_basename() {
-    assert_eq!(go(&["/bin/rm", "x"]), vec![run("/bin/rm"), w("x")]);
+    assert_eq!(go(&["/bin/rm", "x"]), vec![run("/bin/rm"), d("x")]);
 }
 
 #[test]
@@ -103,20 +119,20 @@ fn shell_double_dash_then_script() {
 
 #[test]
 fn rm_all_operands() {
-    assert_eq!(go(&["rm", "a", "b"]), vec![run("rm"), w("a"), w("b")]);
+    assert_eq!(go(&["rm", "a", "b"]), vec![run("rm"), d("a"), d("b")]);
 }
 
 #[test]
 fn rm_cluster_flags() {
-    assert_eq!(go(&["rm", "-rf", "x"]), vec![run("rm"), w("x")]);
-    assert_eq!(go(&["rm", "-r", "-f", "x"]), vec![run("rm"), w("x")]);
+    assert_eq!(go(&["rm", "-rf", "x"]), vec![run("rm"), d("x")]);
+    assert_eq!(go(&["rm", "-r", "-f", "x"]), vec![run("rm"), d("x")]);
 }
 
 #[test]
 fn rm_double_dash_ends_options() {
     assert_eq!(
         go(&["rm", "--", "-rf", "x"]),
-        vec![run("rm"), w("-rf"), w("x")]
+        vec![run("rm"), d("-rf"), d("x")]
     );
 }
 
@@ -124,7 +140,7 @@ fn rm_double_dash_ends_options() {
 fn rm_long_flag_with_equals() {
     assert_eq!(
         go(&["rm", "--interactive=never", "x"]),
-        vec![run("rm"), w("x")]
+        vec![run("rm"), d("x")]
     );
 }
 
@@ -137,11 +153,11 @@ fn rmdir_operands() {
 fn rm_and_rmdir_stop_options_at_first_operand() {
     assert_eq!(
         go(&["rm", "/proj/ok", "-f"]),
-        vec![run("rm"), w("/proj/ok"), w("-f")]
+        vec![run("rm"), d("/proj/ok"), d("-f")]
     );
     assert_eq!(
         go(&["rm", "-r", "/proj/ok", "-f"]),
-        vec![run("rm"), w("/proj/ok"), w("-f")]
+        vec![run("rm"), d("/proj/ok"), d("-f")]
     );
     assert_eq!(
         go(&["rmdir", "/proj/dir", "-p"]),
@@ -212,9 +228,9 @@ fn shred_iterations_value() {
     // GNU shred: -n N, -s SIZE take a value.
     assert_eq!(
         go(&["shred", "-n", "3", "-u", "f"]),
-        vec![run("shred"), w("f")]
+        vec![run("shred"), d("f")]
     );
-    assert_eq!(go(&["shred", "-n3", "f"]), vec![run("shred"), w("f")]);
+    assert_eq!(go(&["shred", "-n3", "f"]), vec![run("shred"), d("f")]);
 }
 
 #[test]
@@ -240,7 +256,7 @@ fn value_flag_without_value_asks() {
 fn mv_sources_and_dest() {
     assert_eq!(
         go(&["mv", "a", "b", "dir"]),
-        vec![run("mv"), w("a"), w("b"), w("dir")]
+        vec![run("mv"), d("a"), d("b"), w("dir")]
     );
 }
 
@@ -249,22 +265,22 @@ fn mv_target_directory_short_and_long() {
     // GNU mv: -t DIR / --target-directory=DIR puts all operands inside DIR.
     assert_eq!(
         go(&["mv", "-t", "dir", "a", "b"]),
-        vec![run("mv"), w("dir"), w("a"), w("b")]
+        vec![run("mv"), w("dir"), d("a"), d("b")]
     );
     assert_eq!(
         go(&["mv", "--target-directory=dir", "a"]),
-        vec![run("mv"), w("dir"), w("a")]
+        vec![run("mv"), w("dir"), d("a")]
     );
     assert_eq!(
         go(&["mv", "--target-directory", "dir", "a"]),
-        vec![run("mv"), w("dir"), w("a")]
+        vec![run("mv"), w("dir"), d("a")]
     );
 }
 
 #[test]
 fn mv_no_target_directory_flag() {
     // GNU mv -T: treat DEST as a normal file.
-    assert_eq!(go(&["mv", "-T", "a", "b"]), vec![run("mv"), w("a"), w("b")]);
+    assert_eq!(go(&["mv", "-T", "a", "b"]), vec![run("mv"), d("a"), w("b")]);
 }
 
 #[test]
@@ -914,7 +930,7 @@ fn wget_missing_value_asks() {
 fn find_delete_uses_each_root() {
     assert_eq!(
         go(&["find", "a", "b", "-name", "*.o", "-delete"]),
-        vec![run("find"), w("a"), w("b")]
+        vec![run("find"), df("a"), df("b")]
     );
 }
 
@@ -922,7 +938,7 @@ fn find_delete_uses_each_root() {
 fn find_delete_defaults_to_cwd() {
     assert_eq!(
         go(&["find", "-name", "*.o", "-delete"]),
-        vec![run("find"), w(".")]
+        vec![run("find"), df(".")]
     );
 }
 
@@ -939,7 +955,7 @@ fn find_skips_global_options_and_value_primaries() {
     );
     assert_eq!(
         go(&["find", "-H", "d", "-delete"]),
-        vec![run("find"), w("d")]
+        vec![run("find"), d("d")]
     );
 }
 
@@ -947,7 +963,7 @@ fn find_skips_global_options_and_value_primaries() {
 fn find_exec_with_placeholder() {
     assert_eq!(
         go(&["find", "d", "e", "-exec", "rm", "{}", ";"]),
-        vec![run("find"), run("rm"), w("d"), w("e")]
+        vec![run("find"), run("rm"), d("d"), d("e")]
     );
 }
 
@@ -955,7 +971,7 @@ fn find_exec_with_placeholder() {
 fn find_exec_plus_terminator() {
     assert_eq!(
         go(&["find", "d", "-exec", "rm", "-f", "{}", "+"]),
-        vec![run("find"), run("rm"), w("d")]
+        vec![run("find"), run("rm"), d("d")]
     );
 }
 
@@ -964,7 +980,7 @@ fn find_exec_variants() {
     for flag in ["-execdir", "-ok", "-okdir"] {
         assert_eq!(
             go(&["find", "d", flag, "rm", "{}", ";"]),
-            vec![run("find"), run("rm"), w("d")],
+            vec![run("find"), run("rm"), d("d")],
             "{flag}"
         );
     }
@@ -1006,7 +1022,7 @@ fn find_exec_unterminated_asks() {
 fn find_exec_nested_wrapper() {
     assert_eq!(
         go(&["find", "d", "-exec", "env", "A=1", "rm", "{}", ";"]),
-        vec![run("find"), run("env"), run("rm"), w("d")]
+        vec![run("find"), run("env"), run("rm"), d("d")]
     );
 }
 
@@ -1014,7 +1030,7 @@ fn find_exec_nested_wrapper() {
 fn find_delete_and_exec_together() {
     assert_eq!(
         go(&["find", "d", "-exec", "touch", "{}", ";", "-delete"]),
-        vec![run("find"), run("touch"), w("d"), w("d")]
+        vec![run("find"), run("touch"), w("d"), d("d")]
     );
 }
 
@@ -1030,23 +1046,23 @@ fn find_fprint_writes_file() {
 fn find_double_dash_and_bsd_f_roots() {
     assert_eq!(
         go(&["find", "--", "/outside", "-delete"]),
-        vec![run("find"), w("/outside")]
+        vec![run("find"), d("/outside")]
     );
     assert_eq!(
         go(&["find", "--", "/outside", "-exec", "rm", "{}", ";"]),
-        vec![run("find"), run("rm"), w("/outside")]
+        vec![run("find"), run("rm"), d("/outside")]
     );
     assert_eq!(
         go(&["find", "-f/outside", "--", "-delete"]),
-        vec![run("find"), w("/outside")]
+        vec![run("find"), d("/outside")]
     );
     assert_eq!(
         go(&["find", "-Pf", "/outside", "--", "-delete"]),
-        vec![run("find"), w("/outside")]
+        vec![run("find"), d("/outside")]
     );
     assert_eq!(
         go(&["find", "-Pf/outside", "--", "-delete"]),
-        vec![run("find"), w("/outside")]
+        vec![run("find"), d("/outside")]
     );
     assert_eq!(
         go(&["find", "-f"]),
@@ -1062,7 +1078,7 @@ fn find_double_dash_and_bsd_f_roots() {
 fn find_ordinary_primaries_and_double_dash_inside() {
     assert_eq!(
         go(&["find", "--", ".", "-name", "*.o", "-delete"]),
-        vec![run("find"), w(".")]
+        vec![run("find"), df(".")]
     );
     assert_eq!(
         go(&["find", "-fprint", "list.txt"]),
@@ -1070,11 +1086,11 @@ fn find_ordinary_primaries_and_double_dash_inside() {
     );
     assert_eq!(
         go(&["find", "-P", "-name", "*.o", "-delete"]),
-        vec![run("find"), w(".")]
+        vec![run("find"), df(".")]
     );
     assert_eq!(
         go(&["find", "-depth", "-name", "*.o", "-delete"]),
-        vec![run("find"), w(".")]
+        vec![run("find"), df(".")]
     );
 }
 
@@ -1113,15 +1129,15 @@ fn find_follow_symlinks_read_only_and_plain_placeholder_allowed() {
     );
     assert_eq!(
         go(&["find", "-L", "-P", ".", "-delete"]),
-        vec![run("find"), w(".")]
+        vec![run("find"), d(".")]
     );
     assert_eq!(
         go(&["find", ".", "-exec", "rm", "-rf", "{}", ";"]),
-        vec![run("find"), run("rm"), w(".")]
+        vec![run("find"), run("rm"), d(".")]
     );
     assert_eq!(
         go(&["find", ".", "-exec", "mv", "{}", "{}.bak", ";"]),
-        vec![run("find"), run("mv"), w("."), w(".")]
+        vec![run("find"), run("mv"), d("."), w(".")]
     );
 }
 
@@ -1144,7 +1160,7 @@ fn find_execdir_relative_non_placeholder_asks() {
 fn find_execdir_placeholder_and_absolute_paths_allowed() {
     assert_eq!(
         go(&["find", "/proj", "-execdir", "rm", "{}", ";"]),
-        vec![run("find"), run("rm"), w("/proj")]
+        vec![run("find"), run("rm"), d("/proj")]
     );
     assert_eq!(
         go(&["find", "/proj", "-execdir", "cp", "{}", "/backup", ";"]),
@@ -1185,15 +1201,15 @@ fn git_other_subcommands_run_only() {
 fn env_strips_assignments_and_flags() {
     assert_eq!(
         go(&["env", "A=1", "B=2", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "-i", "A=1", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "-", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
 }
 
@@ -1202,11 +1218,11 @@ fn env_unset_value() {
     // env -u NAME removes NAME from the environment.
     assert_eq!(
         go(&["env", "-u", "HOME", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "--unset=HOME", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
 }
 
@@ -1215,7 +1231,7 @@ fn env_chdir_rebases_relative_paths() {
     // GNU env -C DIR runs the command in DIR.
     assert_eq!(
         go(&["env", "-C", "d", "rm", "x", "/abs"]),
-        vec![run("env"), run("rm"), w("d/x"), w("/abs")]
+        vec![run("env"), run("rm"), d("d/x"), d("/abs")]
     );
 }
 
@@ -1237,7 +1253,7 @@ fn env_without_command() {
 fn env_double_dash() {
     assert_eq!(
         go(&["env", "--", "rm", "x"]),
-        vec![run("env"), run("rm"), w("x")]
+        vec![run("env"), run("rm"), d("x")]
     );
 }
 
@@ -1260,15 +1276,15 @@ fn nice_adjustment() {
     // nice -n N sets the niceness; `-10` legacy form is a flag cluster.
     assert_eq!(
         go(&["nice", "-n", "5", "rm", "x"]),
-        vec![run("nice"), run("rm"), w("x")]
+        vec![run("nice"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "--adjustment=5", "rm", "x"]),
-        vec![run("nice"), run("rm"), w("x")]
+        vec![run("nice"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "-10", "rm", "x"]),
-        vec![run("nice"), run("rm"), w("x")]
+        vec![run("nice"), run("rm"), d("x")]
     );
     assert_eq!(go(&["nice", "ls"]), vec![run("nice"), run("ls")]);
 }
@@ -1277,7 +1293,7 @@ fn nice_adjustment() {
 fn nohup_wraps() {
     assert_eq!(
         go(&["nohup", "rm", "-rf", "x"]),
-        vec![run("nohup"), run("rm"), w("x")]
+        vec![run("nohup"), run("rm"), d("x")]
     );
 }
 
@@ -1285,7 +1301,7 @@ fn nohup_wraps() {
 fn time_wraps() {
     assert_eq!(
         go(&["time", "-p", "rm", "x"]),
-        vec![run("time"), run("rm"), w("x")]
+        vec![run("time"), run("rm"), d("x")]
     );
 }
 
@@ -1303,15 +1319,15 @@ fn timeout_options_then_duration() {
     // timeout [OPTION] DURATION COMMAND; -k and -s take values.
     assert_eq!(
         go(&["timeout", "5", "rm", "x"]),
-        vec![run("timeout"), run("rm"), w("x")]
+        vec![run("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["timeout", "-k", "2", "-s", "KILL", "5", "rm", "x"]),
-        vec![run("timeout"), run("rm"), w("x")]
+        vec![run("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["timeout", "--signal=KILL", "--foreground", "5s", "rm", "x"]),
-        vec![run("timeout"), run("rm"), w("x")]
+        vec![run("timeout"), run("rm"), d("x")]
     );
 }
 
@@ -1325,15 +1341,15 @@ fn stdbuf_modes() {
     // stdbuf -i/-o/-e MODE; attached and long forms.
     assert_eq!(
         go(&["stdbuf", "-o", "L", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), w("x")]
+        vec![run("stdbuf"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["stdbuf", "-oL", "-eL", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), w("x")]
+        vec![run("stdbuf"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["stdbuf", "--output=0", "-i", "0", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), w("x")]
+        vec![run("stdbuf"), run("rm"), d("x")]
     );
 }
 
@@ -1348,7 +1364,7 @@ fn command_and_builtin_prefixes_are_not_wrappers() {
 fn nested_wrappers() {
     assert_eq!(
         go(&["env", "FOO=1", "timeout", "5", "rm", "-rf", "x"]),
-        vec![run("env"), run("timeout"), run("rm"), w("x")]
+        vec![run("env"), run("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "nohup", "env", "A=1", "mv", "a", "b"]),
@@ -1357,7 +1373,7 @@ fn nested_wrappers() {
             run("nohup"),
             run("env"),
             run("mv"),
-            w("a"),
+            d("a"),
             w("b")
         ]
     );
@@ -1511,7 +1527,7 @@ fn sudo_asks_and_interprets_inner() {
             run("sudo"),
             ask("sudo runs as another user"),
             run("rm"),
-            w("x")
+            d("x")
         ]
     );
 }
@@ -1524,7 +1540,7 @@ fn sudo_options_and_assignments() {
             run("sudo"),
             ask("sudo runs as another user"),
             run("rm"),
-            w("x")
+            d("x")
         ]
     );
     assert_eq!(
@@ -1533,7 +1549,7 @@ fn sudo_options_and_assignments() {
             run("sudo"),
             ask("sudo runs as another user"),
             run("rm"),
-            w("x")
+            d("x")
         ]
     );
 }
@@ -1558,7 +1574,7 @@ fn doas_asks_and_interprets_inner() {
             run("doas"),
             ask("doas runs as another user"),
             run("rm"),
-            w("x")
+            d("x")
         ]
     );
 }

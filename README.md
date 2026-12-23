@@ -97,6 +97,7 @@ A workspace root is a dir the agent can treat as its own. The git checkout that 
 
 - Under a root, any executable file runs without asking, such as `./mvnw` or `../other-repo/scripts/build.sh`. This is `allowProjectCommands`. It defaults to on when the agent passes a session id, which the hooks always do. Set it to `false` to turn it off.
 - Reads and writes anywhere under a root are also allowed. Set `blockProjectDirWrite` to `true` to deny writes there.
+- Deletes (`rm`, `find -delete`, and the source of `mv`) are stricter. They run without asking only strictly inside a root, a temp dir or a `permissions.write` path. Deleting git data or anything else asks. Deleting `/`, home, a system dir, a root itself or the temp dir itself is always denied.
 - `~` is expanded. Lists from all config files are merged.
 - A project script with a `sh` or `bash` `#!` line runs inside safesh, so each command it calls is still checked.
 

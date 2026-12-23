@@ -282,6 +282,7 @@ fn reason_text(decision: &Decision) -> Option<String> {
                 Reason::NotFound => "not found",
                 Reason::ProjectDirWriteBlocked => "project dir writes are blocked",
                 Reason::NotAllowed => "not allowed",
+                Reason::DangerousDelete => messages::DANGEROUS_DELETE,
             }
             .to_string(),
         ),

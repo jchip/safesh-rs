@@ -81,15 +81,17 @@ A command-spec table says which argv slots are write or read paths for each know
 
 | Command | Write paths |
 |---|---|
-| `rm`, `rmdir`, `touch`, `mkdir`, `truncate`, `shred` | all operands |
-| `mv`, `cp`, `install`, `ln`, `rsync` | destination, plus sources for `mv` |
+| `rm`, `shred` | all operands, as deletes (see below) |
+| `rmdir`, `touch`, `mkdir`, `truncate` | all operands |
+| `mv`, `cp`, `install`, `ln`, `rsync` | destination, plus sources for `mv`, as deletes |
 | `chmod`, `chown`, `chgrp` | operands after the mode or owner |
 | `tee` | all operands |
 | `sed -i`, `perl -i` | file operands |
 | `dd` | `of=` |
 | `tar -x`, `unzip` | `-C` / `-d` target, or cwd |
 | `curl -o`, `wget -O` | output file |
-| `find -delete`, `git clean` | search root, or cwd |
+| `find -delete` | search root, or cwd, as a delete |
+| `git clean` | cwd, or the `-C` dir |
 
 Rules:
 
@@ -97,6 +99,19 @@ Rules:
 - An `ask` result goes through the normal retry flow.
 - A known writer with an argv shape we can't parse results in `ask`, not allow.
 - The table is mechanical to build. Its tests come from GNU and BSD man pages.
+
+**Deletes** (`rm`, `shred`, `mv` sources, `find -delete`, `find -exec rm`) get a stricter check than writes, in `policy/delete.rs`:
+
+| Result | Path |
+|---|---|
+| Deny, no approval possible | `/` and its direct children, a drive or user dir (`/Volumes/x`, `/Users/x`), home, a workspace root, the temp dir itself, any dir above one of these, and any dir holding an existing `denyWrite` or safesh state path |
+| Allow | strictly inside a workspace root, a temp dir or a `permissions.write` path |
+| Ask | everything else, including `~/.*` dirs (writable by default), git data (`.git`, except `*.lock`) and a dir that holds a `.git` dir |
+
+- A workspace root or write path as wide as home does not allow deletes in it. Approving a path at a prompt allows that exact path.
+- A symlink is checked both where it sits and where it points.
+- `find` with a test that narrows the match (`-name '*.o'`) may start at a workspace root or temp dir. Without one, `find . -delete` counts as `rm -rf .`.
+- `rmdir` removes only empty dirs, so it stays a plain write.
 
 ### 4.4 Wrappers
 
