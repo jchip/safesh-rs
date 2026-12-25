@@ -301,12 +301,17 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
     shell: &'a mut Shell<SE>,
     params: &ExecutionParameters,
 ) -> &'a jobs::Job {
-    if !ao_list.additional.is_empty() || ao_list.first.timed.is_some() {
+    if !ao_list.additional.is_empty()
+        || ao_list.first.timed.is_some()
+        || (ao_list.first.seq.len() == 1
+            && !matches!(ao_list.first.seq[0], ast::Command::Simple(_)))
+    {
         shell.set_last_background_pid(jobs::LastBackgroundPid::None);
         return spawn_async_ao_list_in_task(ao_list, shell, params);
     }
 
     let cloned_pipeline = ao_list.first.clone();
+    let single_stage = cloned_pipeline.seq.len() == 1;
     let mut bg_shell = shell.clone();
     let mut bg_params = params.clone();
 
@@ -322,21 +327,24 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
     shell.set_last_background_pid(jobs::LastBackgroundPid::Pending(info_rx.clone()));
 
     let join_handle = shell.task_spawner().spawn(async move {
-        let spawn_results = match spawn_pipeline_processes_impl(
-            &cloned_pipeline,
-            &mut bg_shell,
-            &bg_params,
-            true,
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(err) => {
-                let _ = info_tx.send(Some(jobs::JobProcessInfo::default()));
-                return Ok(bg_shell.end_subshell(Err(err), || bg_params.try_stderr(&bg_shell)));
-            }
-        };
+        if single_stage {
+            bg_shell.set_pending_bg_info_tx(Some(info_tx.clone()));
+        }
 
+        let spawn_results =
+            match spawn_pipeline_processes(&cloned_pipeline, &mut bg_shell, &bg_params).await {
+                Ok(results) => results,
+                Err(err) => {
+                    let _ = bg_shell.take_pending_bg_info_tx();
+                    let _ = info_tx.send(Some(jobs::JobProcessInfo {
+                        done: true,
+                        ..jobs::JobProcessInfo::default()
+                    }));
+                    return Ok(bg_shell.end_subshell(Err(err), || bg_params.try_stderr(&bg_shell)));
+                }
+            };
+
+        let early_tx = bg_shell.take_pending_bg_info_tx();
         let bang = cloned_pipeline.bang;
         let last_idx = spawn_results.len().saturating_sub(1);
         let mut info = jobs::JobProcessInfo::default();
@@ -346,17 +354,30 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
             let invert = bang && idx == last_idx;
             match spawn_result {
                 ExecutionSpawnResult::StartedProcess(child) => {
-                    if let Some(pid) = child.pid() {
+                    let child_pid = child.pid();
+                    if let Some(pid) = child_pid {
                         info.pids.push(pid);
+                        info.live_pids.push(pid);
                         if idx == last_idx {
                             info.last_pid = Some(pid);
                         }
                     }
-                    if info.pgid.is_none() {
-                        info.pgid = child.pgid();
+                    if info.live_pgid.is_none() {
+                        info.live_pgid = child.pgid();
                     }
+                    let stage_tx = info_tx.clone();
                     let handle = bg_shell.task_spawner().spawn(async move {
                         let mut res = child.wait_to_completion().await?;
+                        if let Some(pid) = child_pid {
+                            stage_tx.send_modify(|slot| {
+                                if let Some(job_info) = slot {
+                                    job_info.live_pids.retain(|&p| p != pid);
+                                    if job_info.live_pids.is_empty() {
+                                        job_info.live_pgid = None;
+                                    }
+                                }
+                            });
+                        }
                         if invert {
                             res.exit_code =
                                 ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
@@ -390,7 +411,9 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
         }
 
         // Publish spawned PIDs before waiting so `$!` and `wait <pid>` see them immediately.
-        let _ = info_tx.send(Some(info));
+        if !single_stage || early_tx.is_some() {
+            let _ = info_tx.send(Some(info));
+        }
 
         let mut final_result = ExecutionResult::success();
         for handle in stage_handles {
@@ -398,6 +421,13 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
             final_result =
                 bg_shell.end_subshell(stage_result, || bg_params.try_stderr(&bg_shell));
         }
+
+        info_tx.send_modify(|slot| {
+            let job_info = slot.get_or_insert_with(jobs::JobProcessInfo::default);
+            job_info.done = true;
+            job_info.live_pids.clear();
+            job_info.live_pgid = None;
+        });
 
         Ok(final_result)
     });
@@ -604,15 +634,6 @@ async fn spawn_pipeline_processes(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
 ) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
-    spawn_pipeline_processes_impl(pipeline, shell, params, false).await
-}
-
-async fn spawn_pipeline_processes_impl(
-    pipeline: &ast::Pipeline,
-    shell: &mut Shell<impl extensions::ShellExtensions>,
-    params: &ExecutionParameters,
-    force_subshell: bool,
-) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
     let pipeline_len = pipeline.seq.len();
     let mut pipe_readers = vec![];
     let mut pipe_writers = vec![];
@@ -644,11 +665,10 @@ async fn spawn_pipeline_processes_impl(
         // Otherwise, we spawn a separate subshell for each command in the pipeline.
         //
 
-        let run_in_current_shell = !force_subshell
-            && (pipeline_len == 1
-                || (current_pipeline_index == pipeline_len - 1
-                    && shell.options().run_last_pipeline_cmd_in_current_shell
-                    && !shell.options().enable_job_control));
+        let run_in_current_shell = pipeline_len == 1
+            || (current_pipeline_index == pipeline_len - 1
+                && shell.options().run_last_pipeline_cmd_in_current_shell
+                && !shell.options().enable_job_control);
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
@@ -1901,7 +1921,7 @@ pub(crate) async fn setup_redirect(
             }
 
             let expanded_file_path = expanded_fields.remove(0);
-            setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)?;
+            setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append).await?;
         }
 
         ast::IoRedirect::File(specified_fd_num, kind, target) => {
@@ -1968,16 +1988,25 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
-                    let opened_file = extensions::ProcessLauncher::check_open(
-                            shell.process_launcher(),
-                            &shell.absolute_path(&expanded_file_path),
-                            !matches!(
-                                kind,
-                                ast::IoFileRedirectKind::Read
-                                    | ast::IoFileRedirectKind::DuplicateInput
-                            ),
+                    extensions::ProcessLauncher::check_open(
+                        shell.process_launcher(),
+                        &shell.absolute_path(&expanded_file_path),
+                        !matches!(
+                            kind,
+                            ast::IoFileRedirectKind::Read
+                                | ast::IoFileRedirectKind::DuplicateInput
+                        ),
+                    )
+                    .map_err(|err| {
+                        error::ErrorKind::RedirectionFailure(
+                            expanded_file_path.to_string_lossy().to_string(),
+                            err.to_string(),
                         )
-                        .and_then(|()| shell.open_file(&options, &expanded_file_path, params))
+                    })?;
+
+                    let opened_file = shell
+                        .open_file_async(&options, &expanded_file_path, params)
+                        .await
                         .map_err(|err| {
                             error::ErrorKind::RedirectionFailure(
                                 expanded_file_path.to_string_lossy().to_string(),
@@ -2051,7 +2080,8 @@ pub(crate) async fn setup_redirect(
                         // given by `expanded`.
                         setup_redirect_output_and_error_to(
                             shell, params, &expanded, false, /* append? */
-                        )?;
+                        )
+                        .await?;
                     } else {
                         return Err(error::ErrorKind::InvalidRedirection.into());
                     }
@@ -2130,7 +2160,7 @@ pub(crate) async fn setup_redirect(
 /// * `params` - The execution parameters to modify.
 /// * `file_path` - The path to the file to redirect output and error to.
 /// * `append` - Whether to append. If `false`, the file will be truncated.
-fn setup_redirect_output_and_error_to(
+async fn setup_redirect_output_and_error_to(
     shell: &Shell<impl extensions::ShellExtensions>,
     params: &mut ExecutionParameters,
     file_path: &str,
@@ -2145,9 +2175,17 @@ fn setup_redirect_output_and_error_to(
         .truncate(!append)
         .append(append);
 
-    let stdout_file =
-        extensions::ProcessLauncher::check_open(shell.process_launcher(), &abs_file_path, true)
-        .and_then(|()| shell.open_file(&file_options, &abs_file_path, params))
+    extensions::ProcessLauncher::check_open(shell.process_launcher(), &abs_file_path, true)
+        .map_err(|err| {
+            error::ErrorKind::RedirectionFailure(
+                abs_file_path.to_string_lossy().to_string(),
+                err.to_string(),
+            )
+        })?;
+
+    let stdout_file = shell
+        .open_file_async(&file_options, &abs_file_path, params)
+        .await
         .map_err(|err| {
             error::ErrorKind::RedirectionFailure(
                 abs_file_path.to_string_lossy().to_string(),

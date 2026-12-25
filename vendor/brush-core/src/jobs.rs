@@ -25,10 +25,23 @@ const MAX_COMPLETED_PIDS: usize = 1024;
 pub struct JobProcessInfo {
     /// Process ID of the last stage in the job, if it is a native OS child process.
     pub last_pid: Option<sys::process::ProcessId>,
-    /// All native child process IDs spawned for this job.
+    /// All native child process IDs spawned for this job (retained for `wait <pid>`).
     pub pids: Vec<sys::process::ProcessId>,
-    /// First process group ID among the job's native child processes, if any.
-    pub pgid: Option<sys::process::ProcessId>,
+    /// Native child process IDs still running (removed immediately as each child is reaped).
+    pub live_pids: Vec<sys::process::ProcessId>,
+    /// First process group ID among the job's still-running native child processes, if any.
+    pub live_pgid: Option<sys::process::ProcessId>,
+    /// Whether the asynchronous pipeline has finished all stages.
+    pub done: bool,
+}
+
+/// Outcome of resolving `$!`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolveBackgroundPid {
+    /// Background job published its spawned PID (or has no native child process).
+    Ready(Option<sys::process::ProcessId>),
+    /// Background job did not finish starting within [`LastBackgroundPid::RESOLVE_TIMEOUT`].
+    TimedOut,
 }
 
 /// Handle to the process ID of the most recently started background job (`$!`).
@@ -45,17 +58,28 @@ pub enum LastBackgroundPid {
 }
 
 impl LastBackgroundPid {
-    /// Waits until the background job finishes spawning (or fails) and returns its last-stage PID.
-    /// Never hangs: dropping the sender without publishing resolves immediately to `None`.
-    pub async fn resolve(&self) -> Option<sys::process::ProcessId> {
+    /// Maximum time reading `$!` waits for a background job to finish starting.
+    pub const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Waits up to [`Self::RESOLVE_TIMEOUT`] until the background job finishes spawning (or fails)
+    /// and returns its last-stage PID.
+    pub async fn resolve(&self) -> ResolveBackgroundPid {
         match self {
-            Self::None => None,
+            Self::None => ResolveBackgroundPid::Ready(None),
             Self::Pending(rx) => {
                 let mut rx = rx.clone();
-                if let Ok(guard) = rx.wait_for(Option::is_some).await {
-                    return guard.as_ref().and_then(|info| info.last_pid);
+                match tokio::time::timeout(Self::RESOLVE_TIMEOUT, rx.wait_for(Option::is_some))
+                    .await
+                {
+                    Ok(Ok(guard)) => {
+                        return ResolveBackgroundPid::Ready(
+                            guard.as_ref().and_then(|info| info.last_pid),
+                        );
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => return ResolveBackgroundPid::TimedOut,
                 }
-                rx.borrow().as_ref().and_then(|info| info.last_pid)
+                ResolveBackgroundPid::Ready(rx.borrow().as_ref().and_then(|info| info.last_pid))
             }
         }
     }
@@ -138,11 +162,28 @@ impl JobTask {
         }
     }
 
-    /// Returns the process group ID of this task if it has one.
+    /// Returns the process group ID of this task if it has a live native child process.
     pub fn pgid(&self) -> Option<sys::process::ProcessId> {
         match self {
             Self::External(p) => p.pgid(),
-            Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.pgid),
+            Self::AsyncPipeline { info, .. } => info
+                .borrow()
+                .as_ref()
+                .filter(|i| !i.done)
+                .and_then(|i| i.live_pgid),
+            Self::Internal(_) => None,
+        }
+    }
+
+    /// Returns a still-running native child process ID of this task, if any.
+    pub fn live_pid(&self) -> Option<sys::process::ProcessId> {
+        match self {
+            Self::External(p) => p.pid(),
+            Self::AsyncPipeline { info, .. } => info
+                .borrow()
+                .as_ref()
+                .filter(|i| !i.done)
+                .and_then(|i| i.live_pids.last().copied()),
             Self::Internal(_) => None,
         }
     }
@@ -611,9 +652,9 @@ impl Job {
 
     /// Continues the job's stopped processes: all of its process group, if it has one.
     fn continue_processes(&self) -> Result<(), error::Error> {
-        if let Some(pgid) = self.own_process_group() {
+        if let Some(pgid) = self.signalable_pgid() {
             sys::signal::continue_process_group(pgid)
-        } else if let Some(pid) = self.representative_pid() {
+        } else if let Some(pid) = self.signalable_pid() {
             sys::signal::continue_process(pid)
         } else {
             Err(error::ErrorKind::FailedToSendSignal.into())
@@ -622,9 +663,9 @@ impl Job {
 
     /// Checks whether the job can be signaled.
     pub fn check_signalable(&self) -> Result<(), error::Error> {
-        if let Some(pgid) = self.own_process_group() {
+        if let Some(pgid) = self.signalable_pgid() {
             sys::signal::check_process_group_signalable(pgid)
-        } else if let Some(pid) = self.representative_pid() {
+        } else if let Some(pid) = self.signalable_pid() {
             sys::signal::check_signalable(pid)
         } else {
             Err(error::ErrorKind::FailedToSendSignal.into())
@@ -638,9 +679,13 @@ impl Job {
     ///
     /// * `signal` - The signal to send to the job.
     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
-        if let Some(pgid) = self.own_process_group() {
+        if matches!(self.state, JobState::Done) || self.poll_done()?.is_some() {
+            return Err(error::ErrorKind::FailedToSendSignal.into());
+        }
+
+        if let Some(pgid) = self.signalable_pgid() {
             sys::signal::kill_process_group(pgid, signal)?;
-        } else if let Some(pid) = self.representative_pid() {
+        } else if let Some(pid) = self.signalable_pid() {
             sys::signal::kill_process(pid, signal)?;
         } else {
             return Err(error::ErrorKind::FailedToSendSignal.into());
@@ -653,6 +698,25 @@ impl Job {
         }
 
         Ok(())
+    }
+
+    /// Returns a live process group ID safe to signal, or `None` if the job has already ended.
+    fn signalable_pgid(&self) -> Option<sys::process::ProcessId> {
+        if matches!(self.state, JobState::Done) {
+            return None;
+        }
+        self.own_process_group()
+    }
+
+    /// Returns a live process ID safe to signal, or `None` if the job has already ended.
+    fn signalable_pid(&self) -> Option<sys::process::ProcessId> {
+        if matches!(self.state, JobState::Done) {
+            return None;
+        }
+        self.tasks
+            .back()
+            .and_then(JobTask::live_pid)
+            .or_else(|| self.tasks.iter().find_map(JobTask::live_pid))
     }
 
     /// Returns the process ID of the last task in the job, if it is a native child process.

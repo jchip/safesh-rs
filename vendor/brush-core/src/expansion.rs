@@ -2087,8 +2087,17 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 Expansion::from(std::process::id().to_string())
             }
             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
-                if let Some(pid) = self.shell.last_background_pid().resolve().await {
-                    return Expansion::from(pid.to_string());
+                match self.shell.last_background_pid().resolve().await {
+                    crate::jobs::ResolveBackgroundPid::Ready(Some(pid)) => {
+                        return Expansion::from(pid.to_string());
+                    }
+                    crate::jobs::ResolveBackgroundPid::Ready(None) => {}
+                    crate::jobs::ResolveBackgroundPid::TimedOut => {
+                        let _ = writeln!(
+                            self.params.stderr(self.shell),
+                            "$!: timed out after 2s waiting for background job to start",
+                        );
+                    }
                 }
                 Expansion::from(String::new())
             }

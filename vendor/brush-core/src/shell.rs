@@ -114,6 +114,11 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     #[cfg_attr(feature = "serde", serde(skip))]
     last_background_pid: jobs::LastBackgroundPid,
 
+    /// Sender used by a single-stage async subshell to publish early that the command is a
+    /// builtin or shell function with no native OS child PID. Not inherited by cloned subshells.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pending_bg_info_tx: Option<tokio::sync::watch::Sender<Option<jobs::JobProcessInfo>>>,
+
     /// Clone depth from the original ancestor shell.
     depth: usize,
 
@@ -186,6 +191,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
             last_background_pid: self.last_background_pid.clone(),
+            pending_bg_info_tx: None,
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -639,6 +645,29 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
     /// Returns the product display name for this shell.
     pub fn product_display_str(&self) -> Option<&str> {
         self.product_display_str.as_deref()
+    }
+}
+
+impl<SE: extensions::ShellExtensions> Shell<SE> {
+    pub(crate) fn set_pending_bg_info_tx(
+        &mut self,
+        tx: Option<tokio::sync::watch::Sender<Option<jobs::JobProcessInfo>>>,
+    ) {
+        self.pending_bg_info_tx = tx;
+    }
+
+    pub(crate) fn take_pending_bg_info_tx(
+        &mut self,
+    ) -> Option<tokio::sync::watch::Sender<Option<jobs::JobProcessInfo>>> {
+        self.pending_bg_info_tx.take()
+    }
+
+    /// Publishes immediately that this single-stage background shell is running a builtin or
+    /// function with no native OS child PID, so `$!` does not wait for the body to finish.
+    pub(crate) fn publish_no_background_pid(&mut self) {
+        if let Some(tx) = self.pending_bg_info_tx.take() {
+            let _ = tx.send(Some(jobs::JobProcessInfo::default()));
+        }
     }
 }
 

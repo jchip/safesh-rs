@@ -536,6 +536,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         builtin: builtins::Registration<SE>,
     ) -> Result<ExecutionSpawnResult, error::Error> {
         let mut shell = self.shell;
+        shell.publish_no_background_pid();
         let last_arg = Self::take_last_arg(&self.args);
 
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
@@ -633,6 +634,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         func_registration: functions::Registration,
     ) -> Result<ExecutionSpawnResult, error::Error> {
         let mut shell = self.shell;
+        shell.publish_no_background_pid();
         let last_arg = Self::take_last_arg(&self.args);
 
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);

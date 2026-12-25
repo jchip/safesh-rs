@@ -574,3 +574,94 @@ echo "unknown=$?"
     assert_eq!(field(&r.stdout, "after_bare"), "127");
     assert_eq!(field(&r.stdout, "unknown"), "127");
 }
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX mkfifo and sleep")]
+fn last_pid_times_out_on_fifo_and_slow_cmdsub() {
+    let e = Env::new();
+    let cases = [
+        (
+            "fifo",
+            "rm -f test.fifo; mkfifo test.fifo; echo hi > test.fifo & p=$!; echo \"p=$p\"; cat test.fifo; wait",
+            true,
+        ),
+        (
+            "fifo_pipe",
+            "rm -f test2.fifo; mkfifo test2.fifo; echo hi > test2.fifo | cat & p=$!; echo \"p=$p\"; cat test2.fifo; wait",
+            true,
+        ),
+        (
+            "slow_cmdsub",
+            "/bin/echo $(sleep 3; echo late) >/dev/null & p=$!; echo \"p=$p\"; wait",
+            false,
+        ),
+    ];
+
+    for (name, script, expect_hi) in cases {
+        let r = hook_run_timed(&e, script, Duration::from_secs(7));
+        assert_eq!(
+            r.code, 0,
+            "case={name} stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert_eq!(field(&r.stdout, "p"), "", "case={name} expected empty $!");
+        if expect_hi {
+            assert!(
+                r.stdout.lines().any(|l| l == "hi"),
+                "case={name} missing fifo output: {}",
+                r.stdout
+            );
+        }
+        let err_lines: Vec<&str> = r.stderr.lines().collect();
+        assert_eq!(
+            err_lines.len(),
+            1,
+            "case={name} expected one stderr line, got {err_lines:?}"
+        );
+        assert!(
+            err_lines[0].contains("timed out") && err_lines[0].contains("$!"),
+            "case={name} unexpected stderr: {:?}",
+            err_lines[0]
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX signals and sleep")]
+fn kill_job_spec_works_while_running_and_does_not_signal_after_exit() {
+    let e = Env::new();
+    let script = r#"
+sleep 10 &
+p0=$!
+kill -0 %1 2>/dev/null; echo "live_check=$?"
+kill %1 2>/dev/null; echo "live_kill=$?"
+wait %1; echo "live_wait=$?"
+
+sleep 0.1 &
+p=$!
+sleep 0.35
+kill -0 %1 2>k0.err; echo "ended_k0_rc=$?"
+kill %1 2>kt.err; echo "ended_kt_rc=$?"
+echo "ended_k0_msg=$(cat k0.err)"
+echo "ended_kt_msg=$(cat kt.err)"
+wait $p; echo "wait_p=$?"
+"#;
+    let r = hook_run(&e, script);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert_eq!(field(&r.stdout, "live_check"), "0");
+    assert_eq!(field(&r.stdout, "live_kill"), "0");
+    assert!(field(&r.stdout, "live_wait").parse::<u8>().unwrap() > 128);
+    assert_ne!(field(&r.stdout, "ended_k0_rc"), "0");
+    assert_ne!(field(&r.stdout, "ended_kt_rc"), "0");
+    assert!(
+        field(&r.stdout, "ended_k0_msg").contains("failed to send signal"),
+        "kill -0 %1 should skip signaling ended job instead of ESRCH: {}",
+        r.stdout
+    );
+    assert!(
+        field(&r.stdout, "ended_kt_msg").contains("failed to send signal"),
+        "kill %1 should skip signaling ended job instead of ESRCH: {}",
+        r.stdout
+    );
+    assert_eq!(field(&r.stdout, "wait_p"), "0");
+}

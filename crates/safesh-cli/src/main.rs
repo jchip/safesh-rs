@@ -315,12 +315,14 @@ pub(crate) fn execute(
         Ok(rt) => rt,
         Err(e) => return fail(&e.to_string()),
     };
-    let code = match rt.block_on(safesh_exec::run(config, gate)) {
+    let run_gate: Arc<dyn safesh_exec::Gate> = Arc::clone(&gate) as _;
+    let code = match rt.block_on(safesh_exec::run(config, run_gate)) {
         Ok(code) => code,
         Err(e) => fail(&e.to_string()),
     };
-    // Avoid `Runtime::drop` blocking forever in `BlockingPool::shutdown` on orphaned
-    // `spawn_blocking` background jobs (functions/subshells/pipelines) whose reactor is stopped.
+    // Prevent detached `spawn_blocking` background jobs from touching the gate or trace during
+    // teardown, then avoid `Runtime::drop` blocking forever in `BlockingPool::shutdown`.
+    gate.shutdown();
     rt.shutdown_background();
     code
 }

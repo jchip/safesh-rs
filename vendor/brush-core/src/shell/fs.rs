@@ -265,6 +265,41 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         Ok(options.open(path_to_open)?.into())
     }
 
+    /// Async variant of [`Self::open_file`] that offloads blocking FIFO opens onto the blocking
+    /// pool so a background redirect on a named pipe cannot freeze a single-threaded runtime.
+    pub(crate) async fn open_file_async(
+        &self,
+        options: &std::fs::OpenOptions,
+        path: impl AsRef<Path>,
+        params: &ExecutionParameters,
+    ) -> Result<openfiles::OpenFile, std::io::Error> {
+        if let Some(result) = crate::sys::fs::try_open_special_file(path.as_ref()) {
+            return result.map(openfiles::OpenFile::from);
+        }
+
+        let path_to_open = self.absolute_path(path.as_ref());
+
+        if let Some(fd_num) = shell_fd_path_to_fd(&path_to_open)
+            && let Some(open_file) = params.try_fd(self, fd_num)
+        {
+            return Ok(open_file);
+        }
+
+        #[cfg(unix)]
+        if std::fs::metadata(&path_to_open)
+            .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()))
+        {
+            let opts = options.clone();
+            let path = path_to_open.clone();
+            return tokio::task::spawn_blocking(move || opts.open(path))
+                .await
+                .map_err(std::io::Error::other)?
+                .map(openfiles::OpenFile::from);
+        }
+
+        Ok(options.open(path_to_open)?.into())
+    }
+
     /// Replaces the shell's currently configured open files with the given set.
     /// Typically only used by exec-like builtins.
     ///

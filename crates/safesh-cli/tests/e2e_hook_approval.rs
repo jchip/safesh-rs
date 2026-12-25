@@ -622,3 +622,60 @@ fn approved_ask_only_problem_runs() {
         }
     }
 }
+
+/// A background group or function waiting on an approval prompt when the foreground ends
+/// finishes the prompt and removes its pending file (same behavior as before async `$!`).
+#[test]
+fn background_group_and_function_prompt_completes_without_leftover_pending() {
+    for (name, script) in [
+        ("group", "{ x=$(echo ./hello.sh); $x; } & echo fg-done"),
+        (
+            "func",
+            "f() { x=$(echo ./hello.sh); $x; }; f & echo fg-done",
+        ),
+    ] {
+        let harness = T::new("1\n");
+        let hook = harness.hook(script);
+        assert_eq!(
+            hook.decision(),
+            "allow",
+            "case={name} {} {}",
+            hook.stdout,
+            hook.stderr
+        );
+        let mut cmd = std::process::Command::new(sh_path());
+        cmd.arg("-c").arg(hook.command());
+        let base = harness.e.safesh(&[]);
+        cmd.env_clear()
+            .envs(base.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .current_dir(&harness.e.proj)
+            .env_remove("SAFESH_APPROVAL")
+            .env("SAFESH_TEST_BIN_DIRS", &harness.bin)
+            .env("TMUX", "/fake,1,0")
+            .env("TMUX_PANE", "%1")
+            .env("FAKE_LOG", &harness.log)
+            .env("FAKE_INPUT", &harness.input)
+            .env("FAKE_DELAY", "0.3");
+        let run = Run::of(&cmd.output().expect("spawn sh"));
+        assert_eq!(
+            run.code, 0,
+            "case={name} stdout={} stderr={}",
+            run.stdout, run.stderr
+        );
+        assert!(
+            run.stdout.contains("fg-done"),
+            "case={name} stdout={}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.contains("ran-tool"),
+            "case={name} stdout={}",
+            run.stdout
+        );
+        assert_eq!(
+            pending_files(&harness),
+            0,
+            "case={name} left pending file behind"
+        );
+    }
+}

@@ -4,7 +4,7 @@
 //! block is granted for the rest of this run, and the run goes on.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
@@ -31,6 +31,8 @@ pub struct PolicyGate {
     /// Cached script this run executes. Without it there is nothing to retry.
     script_id: Option<String>,
     run_in_background: bool,
+    /// Set once the foreground script has ended and the process is tearing down.
+    shutting_down: AtomicBool,
 }
 
 /// A stop the gate hands back: the message, and the prompt to show if the user can approve it.
@@ -66,6 +68,19 @@ impl PolicyGate {
             ctx: RwLock::new(Arc::new(ctx)),
             script_id,
             run_in_background,
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the run as exiting so detached background threads cannot prompt, write pending
+    /// files, log denials, or execute anything after the foreground script ends.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    fn park_if_shutting_down(&self) {
+        while self.shutting_down.load(Ordering::Acquire) {
+            std::thread::park();
         }
     }
 
@@ -279,10 +294,14 @@ impl PolicyGate {
             }
             Request::Tool { .. } => unreachable!("safesh never asks about a tool call"),
         };
-        let next = saved
-            .and_then(|_| ctx.with_grant(grant))
-            .map_err(|e| messages::denied(&what, &[e]))?;
-        *self.ctx.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        saved.map_err(|e| messages::denied(&what, &[e]))?;
+        {
+            let mut guard = self.ctx.write().unwrap_or_else(PoisonError::into_inner);
+            let next = guard
+                .with_grant(grant)
+                .map_err(|e| messages::denied(&what, &[e]))?;
+            *guard = Arc::new(next);
+        }
         trace::step("approved, going on");
         Ok(())
     }
@@ -392,8 +411,10 @@ fn trace_denial(ev: &str, fields: serde_json::Value, message: &str) {
 
 impl Gate for PolicyGate {
     fn check_exec(&self, req: &ExecRequest<'_>) -> Result<(), String> {
+        self.park_if_shutting_down();
         let argv = trace::preview(&req.argv.join(" "));
         let r = self.resolve(|| self.decide_exec(req));
+        self.park_if_shutting_down();
         match &r {
             Ok(()) => {
                 trace::event("exec", json!({ "argv": argv }));
@@ -413,7 +434,9 @@ impl Gate for PolicyGate {
     }
 
     fn check_open(&self, path: &Path, access: Access) -> Result<(), String> {
+        self.park_if_shutting_down();
         let r = self.resolve(|| self.decide_open(path, access));
+        self.park_if_shutting_down();
         if let Err(m) = &r {
             let fields = json!({ "path": path, "access": format!("{access:?}").to_lowercase() });
             trace_denial("open.blocked", fields, m);
@@ -503,5 +526,68 @@ mod tests {
         let err = gate.decide_exec(&req).unwrap_err().message;
         assert!(err.contains("retry-path"), "{err}");
         assert!(err.contains(&*a.to_string_lossy()), "{err}");
+    }
+
+    #[test]
+    fn concurrent_once_grants_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut host = HostEnv::from_process();
+        host.home = dir.path().join("home");
+        host.tmpdir = Some(dir.path().join("tmp"));
+        host.state_dir = dir.path().join("state");
+        let ctx = Context::load_with(host, &project, None).unwrap();
+        let gate = Arc::new(PolicyGate::new(ctx, Some("script-1".into()), false));
+
+        let n = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let mut tools = Vec::with_capacity(n);
+        for i in 0..n {
+            let p = dir.path().join(format!("tool-{i}"));
+            std::fs::write(&p, "").unwrap();
+            tools.push(p);
+        }
+
+        let handles: Vec<_> = tools
+            .iter()
+            .enumerate()
+            .map(|(i, tool)| {
+                let gate = Arc::clone(&gate);
+                let barrier = Arc::clone(&barrier);
+                let name = tool.to_string_lossy().into_owned();
+                std::thread::spawn(move || {
+                    let ask = Ask {
+                        pending_id: format!("p-{i}"),
+                        kind: PendingKind::Command,
+                        request: Request::Command {
+                            commands: vec![name.clone()],
+                            command: Some(name),
+                        },
+                        destructive: false,
+                        asks: Vec::new(),
+                    };
+                    barrier.wait();
+                    gate.answered(&ask, Choice::Once).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for tool in &tools {
+            let name = tool.to_string_lossy().into_owned();
+            let req = ExecRequest {
+                program: tool,
+                argv: vec![name],
+                cwd: &project,
+            };
+            assert!(
+                gate.decide_exec(&req).is_ok(),
+                "once-grant lost for {}",
+                tool.display()
+            );
+        }
     }
 }

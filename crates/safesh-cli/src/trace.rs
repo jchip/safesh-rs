@@ -132,36 +132,43 @@ pub fn start(
 /// Adds the script id, session and cwd to later events, when known.
 pub fn set_context(id: Option<&str>, session: Option<&str>, cwd: Option<&Path>) {
     let Some(t) = TRACER.get() else { return };
-    {
-        let Ok(mut g) = t.inner.lock() else { return };
-        if let Some(i) = id {
-            g.id = Some(i.to_string());
-        }
-        if let Some(s) = session {
-            g.session = Some(s.to_string());
-        }
-        if let Some(c) = cwd {
-            g.cwd = Some(c.to_string_lossy().into_owned());
-        }
+    let Ok(mut g) = t.inner.lock() else { return };
+    if g.ended {
+        return;
     }
-    write_active();
+    if let Some(i) = id {
+        g.id = Some(i.to_string());
+    }
+    if let Some(s) = session {
+        g.session = Some(s.to_string());
+    }
+    if let Some(c) = cwd {
+        g.cwd = Some(c.to_string_lossy().into_owned());
+    }
+    write_active_locked(t, &g);
 }
 
 /// Appends one event. `fields` must be a JSON object; anything else is dropped.
 pub fn event(ev: &str, fields: Value) {
     let Some(t) = TRACER.get() else { return };
+    let Ok(g) = t.inner.lock() else { return };
+    if g.ended {
+        return;
+    }
+    append_event_locked(t, &g, ev, fields);
+}
+
+fn append_event_locked(t: &Tracer, g: &Inner, ev: &str, fields: Value) {
     let mut line = Map::new();
     line.insert("ts".into(), now_local().into());
     line.insert("pid".into(), std::process::id().into());
     line.insert("kind".into(), t.kind.into());
     line.insert("ev".into(), ev.into());
-    if let Ok(g) = t.inner.lock() {
-        if let Some(i) = &g.id {
-            line.insert("id".into(), i.clone().into());
-        }
-        if let Some(s) = &g.session {
-            line.insert("session".into(), s.clone().into());
-        }
+    if let Some(i) = &g.id {
+        line.insert("id".into(), i.clone().into());
+    }
+    if let Some(s) = &g.session {
+        line.insert("session".into(), s.clone().into());
     }
     if let Value::Object(f) = fields {
         line.extend(f.into_iter().filter(|(_, v)| !v.is_null()));
@@ -249,23 +256,25 @@ fn prune_logs(dir: &Path) {
 /// Records what the process is doing now, for `safesh status`.
 pub fn step(text: impl Into<String>) {
     let Some(t) = TRACER.get() else { return };
-    {
-        let Ok(mut g) = t.inner.lock() else { return };
-        g.step = text.into();
-        g.step_at = now_local();
-        g.child = None;
+    let Ok(mut g) = t.inner.lock() else { return };
+    if g.ended {
+        return;
     }
-    write_active();
+    g.step = text.into();
+    g.step_at = now_local();
+    g.child = None;
+    write_active_locked(t, &g);
 }
 
 /// Records the child started for the current step.
 pub fn child(pid: i32) {
     let Some(t) = TRACER.get() else { return };
-    {
-        let Ok(mut g) = t.inner.lock() else { return };
-        g.child = Some(pid);
+    let Ok(mut g) = t.inner.lock() else { return };
+    if g.ended {
+        return;
     }
-    write_active();
+    g.child = Some(pid);
+    write_active_locked(t, &g);
 }
 
 /// Path of the regular file that fd 1 or 2 writes to. `None` for a pipe, a tty, or when the
@@ -301,6 +310,10 @@ fn write_active() {
     if g.ended {
         return;
     }
+    write_active_locked(t, &g);
+}
+
+fn write_active_locked(t: &Tracer, g: &Inner) {
     let v = json!({
         "pid": std::process::id(),
         "kind": t.kind,
@@ -314,7 +327,6 @@ fn write_active() {
         "output": g.output,
         "stderr": g.stderr,
     });
-    drop(g);
     let dir = active_dir(&t.state_dir);
     if private_dir(&dir).is_err() {
         return;
@@ -330,19 +342,21 @@ fn write_active() {
 /// Logs `<kind>.end` with the exit code and removes the active file.
 pub fn end(code: u8) {
     let Some(t) = TRACER.get() else { return };
-    {
-        let Ok(mut g) = t.inner.lock() else { return };
-        if g.ended {
-            return;
-        }
-        g.ended = true;
+    let Ok(mut g) = t.inner.lock() else { return };
+    if g.ended {
+        return;
     }
+    g.ended = true;
     let ms = u64::try_from(t.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    event(
+    append_event_locked(
+        t,
+        &g,
         &format!("{}.end", t.kind),
         json!({ "code": code, "ms": ms }),
     );
-    let _ = std::fs::remove_file(active_path(&t.state_dir));
+    let path = active_path(&t.state_dir);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("tmp"));
 }
 
 // ---------- safesh status ----------
@@ -628,5 +642,59 @@ mod tests {
         for p in &kept {
             assert!(p.exists(), "{}", p.display());
         }
+    }
+
+    #[test]
+    fn nothing_is_written_after_end() {
+        let td = tempfile::tempdir().unwrap();
+        let state = td.path();
+        start(state, "run", Some("id1"), Some("s1"), json!({}));
+        assert!(active_path(state).exists());
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for j in 0..50 {
+                    event("bg.ev", json!({ "i": i, "j": j }));
+                    step(format!("bg-{i}-{j}"));
+                    child(1000 + i * 100 + j);
+                    set_context(Some("id1"), Some("s1"), None);
+                }
+            }));
+        }
+        barrier.wait();
+        end(0);
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Any direct calls after end must also be no-ops.
+        event("after.end", json!({}));
+        step("after-end");
+        child(9999);
+        end(126);
+
+        let active = active_path(state);
+        assert!(!active.exists(), "active file recreated after end");
+        assert!(
+            !active.with_extension("tmp").exists(),
+            "active tmp file left after end"
+        );
+
+        let mut events = Vec::new();
+        for entry in std::fs::read_dir(log_dir(state)).unwrap().flatten() {
+            for line in std::fs::read_to_string(entry.path()).unwrap().lines() {
+                events.push(serde_json::from_str::<Value>(line).unwrap());
+            }
+        }
+        let end_positions: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, v)| (v["ev"] == "run.end").then_some(idx))
+            .collect();
+        assert_eq!(end_positions, vec![events.len() - 1], "{events:?}");
+        assert_eq!(events.last().unwrap()["code"], 0);
     }
 }
