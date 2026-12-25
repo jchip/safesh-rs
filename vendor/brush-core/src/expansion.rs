@@ -1942,7 +1942,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             brush_parser::word::Parameter::Positional(p) => {
                 if *p == 0 {
                     Ok(self
-                        .expand_special_parameter(&brush_parser::word::SpecialParameter::ShellName))
+                        .expand_special_parameter(&brush_parser::word::SpecialParameter::ShellName)
+                        .await)
                 } else if let Some(parameter) =
                     self.shell.current_shell_args().get((p - 1) as usize)
                 {
@@ -1951,7 +1952,9 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                     self.undefined_expansion(parameter, allow_unset_vars)
                 }
             }
-            brush_parser::word::Parameter::Special(s) => Ok(self.expand_special_parameter(s)),
+            brush_parser::word::Parameter::Special(s) => {
+                Ok(self.expand_special_parameter(s).await)
+            }
             brush_parser::word::Parameter::Named(n) => {
                 if !env::valid_variable_name(n.as_str()) {
                     Err(error::ErrorKind::BadSubstitution(n.clone()).into())
@@ -2058,7 +2061,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         Ok(index_to_use)
     }
 
-    fn expand_special_parameter(
+    async fn expand_special_parameter(
         &self,
         parameter: &brush_parser::word::SpecialParameter,
     ) -> Expansion {
@@ -2084,7 +2087,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 Expansion::from(std::process::id().to_string())
             }
             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
-                if let Some(pid) = self.shell.last_background_pid() {
+                if let Some(pid) = self.shell.last_background_pid().resolve().await {
                     return Expansion::from(pid.to_string());
                 }
                 Expansion::from(String::new())

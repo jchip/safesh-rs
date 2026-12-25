@@ -315,10 +315,14 @@ pub(crate) fn execute(
         Ok(rt) => rt,
         Err(e) => return fail(&e.to_string()),
     };
-    match rt.block_on(safesh_exec::run(config, gate)) {
+    let code = match rt.block_on(safesh_exec::run(config, gate)) {
         Ok(code) => code,
         Err(e) => fail(&e.to_string()),
-    }
+    };
+    // Avoid `Runtime::drop` blocking forever in `BlockingPool::shutdown` on orphaned
+    // `spawn_blocking` background jobs (functions/subshells/pipelines) whose reactor is stopped.
+    rt.shutdown_background();
+    code
 }
 
 fn command_args(script: String) -> safesh_exec::ShellArgs {

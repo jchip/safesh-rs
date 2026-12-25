@@ -110,8 +110,9 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// The status of each of the commands in the last pipeline.
     last_pipeline_statuses: Vec<u8>,
 
-    /// Process ID of the most recently started asynchronous command, if it has one.
-    last_background_pid: Option<crate::sys::process::ProcessId>,
+    /// Process ID handle of the most recently started asynchronous command, if it has one.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    last_background_pid: jobs::LastBackgroundPid,
 
     /// Clone depth from the original ancestor shell.
     depth: usize,
@@ -184,7 +185,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
-            last_background_pid: self.last_background_pid,
+            last_background_pid: self.last_background_pid.clone(),
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -604,13 +605,13 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
         self.last_exit_status_change_count += 1;
     }
 
-    /// Returns the process ID of the most recently started background pipeline, if known.
-    pub fn last_background_pid(&self) -> Option<crate::sys::process::ProcessId> {
-        self.last_background_pid
+    /// Returns the process ID handle of the most recently started background pipeline.
+    pub fn last_background_pid(&self) -> &jobs::LastBackgroundPid {
+        &self.last_background_pid
     }
 
-    /// Updates the process ID of the most recently started background pipeline.
-    pub fn set_last_background_pid(&mut self, pid: Option<crate::sys::process::ProcessId>) {
+    /// Updates the process ID handle of the most recently started background pipeline.
+    pub fn set_last_background_pid(&mut self, pid: jobs::LastBackgroundPid) {
         self.last_background_pid = pid;
     }
 

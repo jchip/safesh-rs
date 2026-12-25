@@ -106,11 +106,11 @@ pub trait ShellState {
     /// Updates the last exit status.
     fn set_last_exit_status(&mut self, status: u8);
 
-    /// Returns the process ID of the most recently started background pipeline, if known.
-    fn last_background_pid(&self) -> Option<crate::sys::process::ProcessId>;
+    /// Returns the process ID handle of the most recently started background pipeline.
+    fn last_background_pid(&self) -> &crate::jobs::LastBackgroundPid;
 
-    /// Updates the process ID of the most recently started background pipeline.
-    fn set_last_background_pid(&mut self, pid: Option<crate::sys::process::ProcessId>);
+    /// Updates the process ID handle of the most recently started background pipeline.
+    fn set_last_background_pid(&mut self, pid: crate::jobs::LastBackgroundPid);
 
     /// Returns the key bindings helper for the shell.
     fn key_bindings(&self) -> Option<&KeyBindingsHelper>;

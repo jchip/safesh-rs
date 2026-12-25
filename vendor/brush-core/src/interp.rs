@@ -252,7 +252,7 @@ impl Execute for ast::CompoundList {
 
             if run_async {
                 if !shell.options().do_not_execute_commands {
-                    let job = spawn_async_ao_list(ao_list, shell, params).await?;
+                    let job = spawn_async_ao_list(ao_list, shell, params);
                     let job_formatted = job.to_pid_style_string();
 
                     if shell.options().interactive && !shell.is_subshell() {
@@ -296,17 +296,17 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
     })
 }
 
-async fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
+fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
     shell: &'a mut Shell<SE>,
     params: &ExecutionParameters,
-) -> Result<&'a jobs::Job, error::Error> {
+) -> &'a jobs::Job {
     if !ao_list.additional.is_empty() || ao_list.first.timed.is_some() {
-        shell.set_last_background_pid(None);
-        return Ok(spawn_async_ao_list_in_task(ao_list, shell, params));
+        shell.set_last_background_pid(jobs::LastBackgroundPid::None);
+        return spawn_async_ao_list_in_task(ao_list, shell, params);
     }
 
-    let pipeline = &ao_list.first;
+    let cloned_pipeline = ao_list.first.clone();
     let mut bg_shell = shell.clone();
     let mut bg_params = params.clone();
 
@@ -318,57 +318,98 @@ async fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
         bg_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
     }
 
-    let spawn_results =
-        spawn_pipeline_processes_impl(pipeline, &mut bg_shell, &bg_params, true).await?;
+    let (info_tx, info_rx) = tokio::sync::watch::channel(None::<jobs::JobProcessInfo>);
+    shell.set_last_background_pid(jobs::LastBackgroundPid::Pending(info_rx.clone()));
 
-    let bang = pipeline.bang;
-    let last_idx = spawn_results.len().saturating_sub(1);
-    let mut tasks = Vec::with_capacity(spawn_results.len());
+    let join_handle = shell.task_spawner().spawn(async move {
+        let spawn_results = match spawn_pipeline_processes_impl(
+            &cloned_pipeline,
+            &mut bg_shell,
+            &bg_params,
+            true,
+        )
+        .await
+        {
+            Ok(results) => results,
+            Err(err) => {
+                let _ = info_tx.send(Some(jobs::JobProcessInfo::default()));
+                return Ok(bg_shell.end_subshell(Err(err), || bg_params.try_stderr(&bg_shell)));
+            }
+        };
 
-    for (idx, spawn_result) in spawn_results.into_iter().enumerate() {
-        let invert = bang && idx == last_idx;
-        let task = match spawn_result {
-            ExecutionSpawnResult::StartedProcess(child) => {
-                let pid = child.pid();
-                let pgid = child.pgid();
-                let handle = shell.task_spawner().spawn(async move {
-                    let mut res = child.wait_to_completion().await?;
+        let bang = cloned_pipeline.bang;
+        let last_idx = spawn_results.len().saturating_sub(1);
+        let mut info = jobs::JobProcessInfo::default();
+        let mut stage_handles = Vec::with_capacity(spawn_results.len());
+
+        for (idx, spawn_result) in spawn_results.into_iter().enumerate() {
+            let invert = bang && idx == last_idx;
+            match spawn_result {
+                ExecutionSpawnResult::StartedProcess(child) => {
+                    if let Some(pid) = child.pid() {
+                        info.pids.push(pid);
+                        if idx == last_idx {
+                            info.last_pid = Some(pid);
+                        }
+                    }
+                    if info.pgid.is_none() {
+                        info.pgid = child.pgid();
+                    }
+                    let handle = bg_shell.task_spawner().spawn(async move {
+                        let mut res = child.wait_to_completion().await?;
+                        if invert {
+                            res.exit_code =
+                                ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
+                        }
+                        Ok(res)
+                    });
+                    stage_handles.push(handle);
+                }
+                ExecutionSpawnResult::StartedTask(handle) => {
+                    if invert {
+                        let wrapped = bg_shell.task_spawner().spawn(async move {
+                            let mut res = handle.await??;
+                            res.exit_code =
+                                ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
+                            Ok(res)
+                        });
+                        stage_handles.push(wrapped);
+                    } else {
+                        stage_handles.push(handle);
+                    }
+                }
+                ExecutionSpawnResult::Completed(mut res) => {
                     if invert {
                         res.exit_code =
                             ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
                     }
-                    Ok(res)
-                });
-                jobs::JobTask::ExternalTask { pid, pgid, handle }
-            }
-            ExecutionSpawnResult::StartedTask(handle) => {
-                if invert {
-                    let wrapped = shell.task_spawner().spawn(async move {
-                        let mut res = handle.await??;
-                        res.exit_code =
-                            ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
-                        Ok(res)
-                    });
-                    jobs::JobTask::Internal(wrapped)
-                } else {
-                    jobs::JobTask::Internal(handle)
+                    let handle = bg_shell.task_spawner().spawn(async move { Ok(res) });
+                    stage_handles.push(handle);
                 }
             }
-            ExecutionSpawnResult::Completed(mut res) => {
-                if invert {
-                    res.exit_code = ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
-                }
-                jobs::JobTask::Internal(shell.task_spawner().spawn(async move { Ok(res) }))
-            }
-        };
-        tasks.push(task);
-    }
+        }
 
-    let job = jobs::Job::new(tasks, ao_list.to_string(), jobs::JobState::Running);
-    let last_pid = job.last_pid();
-    shell.set_last_background_pid(last_pid);
+        // Publish spawned PIDs before waiting so `$!` and `wait <pid>` see them immediately.
+        let _ = info_tx.send(Some(info));
 
-    Ok(shell.jobs_mut().add_as_current(job))
+        let mut final_result = ExecutionResult::success();
+        for handle in stage_handles {
+            let stage_result = handle.await.and_then(|inner| inner);
+            final_result =
+                bg_shell.end_subshell(stage_result, || bg_params.try_stderr(&bg_shell));
+        }
+
+        Ok(final_result)
+    });
+
+    shell.jobs_mut().add_as_current(jobs::Job::new(
+        [jobs::JobTask::AsyncPipeline {
+            info: info_rx,
+            handle: join_handle,
+        }],
+        ao_list.to_string(),
+        jobs::JobState::Running,
+    ))
 }
 
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(

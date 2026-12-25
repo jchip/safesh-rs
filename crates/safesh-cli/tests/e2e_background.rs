@@ -2,6 +2,87 @@
 
 mod common;
 use common::*;
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `command` through `safesh hook` and executes the rewrite with a hard time limit
+/// so any hang becomes a fast, named failure instead of stalling the test suite.
+fn hook_run_timed(e: &Env, command: &str, limit: Duration) -> Run {
+    let h = e.hook(command);
+    assert_eq!(
+        h.decision(),
+        "allow",
+        "not rewritten: {} {}",
+        h.stdout,
+        h.stderr
+    );
+    let rewritten = h.command();
+    let mut c = Command::new(sh_path());
+    c.env_clear()
+        .env("PATH", {
+            let base = std::env::var_os("PATH").unwrap_or_default();
+            match &e.path_prefix {
+                Some(dir) => std::env::join_paths(
+                    std::iter::once(dir.clone()).chain(std::env::split_paths(&base)),
+                )
+                .expect("join PATH"),
+                None => base,
+            }
+        })
+        .env("HOME", &e.home)
+        .env("TMPDIR", e.root.join("tmp"))
+        .env("SAFESH_STATE_DIR", &e.state)
+        .env("SAFESH_APPROVAL", "off")
+        .current_dir(&e.proj)
+        .arg("-c")
+        .arg(&rewritten)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = c.spawn().expect("spawn sh");
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("test script timed out after {limit:?} (possible safesh hang): {command}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Wait briefly for stdout/stderr readers (a detached grandchild might still hold them).
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Run {
+        code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    }
+}
+
+fn hook_run(e: &Env, command: &str) -> Run {
+    hook_run_timed(e, command, DEFAULT_TEST_TIMEOUT)
+}
 
 /// Parses a single `key=val` line from `stdout`.
 fn field<'a>(stdout: &'a str, key: &str) -> &'a str {
@@ -33,7 +114,7 @@ v=p; echo "indirect=${!v}"
 wait
 echo "after=$!"
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stderr={}", r.stderr);
 
     let self_pid = parse_pid(field(&r.stdout, "self"), "self");
@@ -72,7 +153,7 @@ kill $p 2>/dev/null || true
 kill $p1 2>/dev/null || true
 wait 2>/dev/null || true
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
 
     let self_pid = parse_pid(field(&r.stdout, "self"), "self");
@@ -99,7 +180,7 @@ echo "bang=$p"
 wait $p
 echo "rc=$?"
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
     let _ = parse_pid(field(&r.stdout, "bang"), "bang");
     assert_eq!(field(&r.stdout, "rc"), "42");
@@ -126,7 +207,7 @@ wait $p_b; echo "b_wait=$?"
 kill -0 $p_a 2>/dev/null; echo "a_after=$?"
 kill -0 $p_b 2>/dev/null; echo "b_after=$?"
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
 
     let self_pid = parse_pid(field(&r.stdout, "self"), "self");
@@ -168,7 +249,7 @@ wait $p2; echo "p2_rc=$?"
 p3=$!
 wait $p3; echo "p3_rc=$?"
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
 
     let self_pid = parse_pid(field(&r.stdout, "self"), "self");
@@ -181,7 +262,11 @@ wait $p3; echo "p3_rc=$?"
         "expected signal exit code >128, got {killed_rc}"
     );
     assert_ne!(field(&r.stdout, "after"), "0");
-    assert_eq!(field(&r.stdout, "second_wait"), "127");
+    assert_eq!(
+        field(&r.stdout, "second_wait").parse::<u8>().unwrap(),
+        killed_rc,
+        "second wait $p should return remembered exit status like bash"
+    );
     assert_ne!(
         field(&r.stdout, "reaped_alive"),
         "0",
@@ -209,7 +294,7 @@ kill -0 $p 2>/dev/null; echo "after=$?"
 "#,
     );
     for cmd in ["bash bg.sh", "/bin/bash bg.sh"] {
-        let r = e.hook_run(cmd);
+        let r = hook_run(&e, cmd);
         assert_eq!(
             r.code, 0,
             "cmd={cmd} stdout={} stderr={}",
@@ -253,7 +338,7 @@ kill $p2
 kill $p3
 wait
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
 
     let self_pid = field(&r.stdout, "self");
@@ -291,7 +376,7 @@ wait $p
 echo "p=$p"
 echo "sub=$sub"
 "#;
-    let r = e.hook_run(script);
+    let r = hook_run(&e, script);
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
     let p = parse_pid(field(&r.stdout, "p"), "p");
     let sub = parse_pid(field(&r.stdout, "sub"), "sub");
@@ -306,12 +391,186 @@ fn gate_still_blocks_denied_background_command_and_redirect() {
     fake_tool(&bin, "deploy");
     let e = e.with_path_prefix(bin);
 
-    let r = e.hook_run("x=$(echo deploy); $x & echo after");
+    let r = hook_run(&e, "x=$(echo deploy); $x & echo after");
     assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
     assert!(!r.stdout.contains("RAN deploy"), "{}", r.stdout);
 
     let (t, th) = denied_target("safesh-e2e-bg-redir");
-    let r = e.hook_run(&format!("out=$(echo {t}); sleep 0.1 > \"$out\" & wait"));
+    let r = hook_run(&e, &format!("out=$(echo {t}); sleep 0.1 > \"$out\" & wait"));
     assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
     assert_absent(&th);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+fn async_slow_expansion_does_not_block_foreground() {
+    let e = Env::new();
+    let script = r#"
+s=$SECONDS
+/bin/echo $(sleep 2; echo late) >/dev/null &
+echo "ext_fg=$((SECONDS - s))"
+echo $(sleep 2; echo late) >/dev/null &
+echo "builtin_fg=$((SECONDS - s))"
+wait
+"#;
+    let r = hook_run(&e, script);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    let ext_fg: u64 = field(&r.stdout, "ext_fg").parse().unwrap();
+    let builtin_fg: u64 = field(&r.stdout, "builtin_fg").parse().unwrap();
+    assert!(
+        ext_fg < 2,
+        "external async command blocked foreground for {ext_fg}s"
+    );
+    assert!(
+        builtin_fg < 2,
+        "builtin async command blocked foreground for {builtin_fg}s"
+    );
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+fn last_pid_waits_for_slow_expansion_and_returns_real_id() {
+    let e = Env::new();
+    let script = r#"
+echo "self=$$"
+/bin/echo $(sleep 0.5; echo x) >/dev/null &
+p_echo=$!
+echo "echo_pid=$p_echo"
+wait $p_echo
+echo "echo_rc=$?"
+
+sleep $(sleep 0.5; echo 5) >/dev/null 2>&1 &
+p=$!
+echo "bang=$p"
+kill -0 $p 2>/dev/null; echo "alive=$?"
+kill $p
+wait $p; echo "rc=$?"
+kill -0 $p 2>/dev/null; echo "after=$?"
+"#;
+    let r = hook_run(&e, script);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    let self_pid = parse_pid(field(&r.stdout, "self"), "self");
+    let echo_pid = parse_pid(field(&r.stdout, "echo_pid"), "echo_pid");
+    let bang = parse_pid(field(&r.stdout, "bang"), "bang");
+    assert_ne!(echo_pid, self_pid);
+    assert_eq!(field(&r.stdout, "echo_rc"), "0");
+    assert_ne!(bang, self_pid);
+    assert_ne!(bang, echo_pid);
+    assert_eq!(field(&r.stdout, "alive"), "0");
+    assert!(field(&r.stdout, "rc").parse::<u8>().unwrap() > 128);
+    assert_ne!(field(&r.stdout, "after"), "0");
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+fn last_pid_no_process_cases_end_fast_and_never_leak_old_pid() {
+    let e = Env::new();
+    let cases = [
+        ("function", "f() { sleep 2 >/dev/null 2>&1; }; f &"),
+        ("builtin", "echo hi >/dev/null &"),
+        ("not_found", "cmd=$(echo no_such_program_zz_98765); $cmd &"),
+        ("bad_redirect", "/bin/echo x > ./no-such-dir-zz/x &"),
+    ];
+
+    for (name, bg_cmd) in cases {
+        let script = format!(
+            r#"
+echo "self=$$"
+sleep 5 >/dev/null 2>&1 & old=$!
+echo "old=$old"
+{bg_cmd}
+p=$!
+echo "p=$p"
+kill $old 2>/dev/null || true
+"#
+        );
+        let start = Instant::now();
+        let r = hook_run_timed(&e, &script, Duration::from_secs(3));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            r.code, 0,
+            "case={name} stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "case={name} took {elapsed:?}, expected < 1s"
+        );
+        let self_pid = field(&r.stdout, "self");
+        let old_pid = field(&r.stdout, "old");
+        let _ = parse_pid(old_pid, "old");
+        let p = field(&r.stdout, "p");
+        assert_ne!(p, self_pid, "case={name} leaked self pid");
+        assert_ne!(p, old_pid, "case={name} leaked previous job pid");
+        assert!(p.is_empty(), "case={name} expected empty $!, got {p:?}");
+    }
+
+    // Denied by the gate: must exit 126 quickly without hanging or running the tool.
+    let bin = e.outside.join("bin");
+    fake_tool(&bin, "deploy");
+    let e_denied = e.with_path_prefix(bin);
+    let start = Instant::now();
+    let r = hook_run_timed(
+        &e_denied,
+        "x=$(echo deploy); $x & p=$!; echo \"p=$p\"",
+        Duration::from_secs(3),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(r.code, 126, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "denied case took {elapsed:?}, expected < 1s"
+    );
+    assert!(!r.stdout.contains("RAN deploy"), "{}", r.stdout);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX sleep")]
+fn background_spawn_blocking_jobs_do_not_hang_on_exit() {
+    let e = Env::new();
+    let cases = [
+        ("fn_bg", "f() { sleep 0.3 >/dev/null 2>&1; }; f & echo done"),
+        ("grp_bg", "{ sleep 0.3 >/dev/null 2>&1; } & echo done"),
+        ("sub_bg", "( sleep 0.3 >/dev/null 2>&1 ) & echo done"),
+        (
+            "pipe_fn_bg",
+            "f() { sleep 0.3 >/dev/null 2>&1; }; f | cat >/dev/null & echo done",
+        ),
+    ];
+    for (name, script) in cases {
+        let r = hook_run_timed(&e, script, Duration::from_secs(3));
+        assert_eq!(
+            r.code, 0,
+            "case={name} stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert_eq!(r.stdout.trim(), "done", "case={name}");
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses /bin/sh")]
+fn wait_pid_remembers_exit_status_until_bare_wait() {
+    let e = Env::new();
+    let script = r#"
+/bin/sh -c 'exit 3' & a=$!
+/bin/sh -c 'exit 4' & b=$!
+wait $a $b
+echo "rc=$?"
+wait $a
+echo "again=$?"
+wait
+echo "bare=$?"
+wait $a 2>/dev/null
+echo "after_bare=$?"
+wait 999999 2>/dev/null
+echo "unknown=$?"
+"#;
+    let r = hook_run(&e, script);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert_eq!(field(&r.stdout, "rc"), "4");
+    assert_eq!(field(&r.stdout, "again"), "3");
+    assert_eq!(field(&r.stdout, "bare"), "0");
+    assert_eq!(field(&r.stdout, "after_bare"), "127");
+    assert_eq!(field(&r.stdout, "unknown"), "127");
 }

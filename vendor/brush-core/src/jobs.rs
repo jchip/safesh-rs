@@ -6,6 +6,7 @@ use std::fmt::Display;
 
 use futures::FutureExt;
 
+use crate::ExecutionExitCode;
 use crate::ExecutionResult;
 use crate::error;
 use crate::processes;
@@ -16,24 +17,69 @@ use crate::traps;
 
 pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 
+/// Maximum number of completed background PID exit statuses retained for repeated `wait <pid>`.
+const MAX_COMPLETED_PIDS: usize = 1024;
+
+/// Process identifiers discovered once an asynchronous pipeline finishes spawning its stages.
+#[derive(Clone, Debug, Default)]
+pub struct JobProcessInfo {
+    /// Process ID of the last stage in the job, if it is a native OS child process.
+    pub last_pid: Option<sys::process::ProcessId>,
+    /// All native child process IDs spawned for this job.
+    pub pids: Vec<sys::process::ProcessId>,
+    /// First process group ID among the job's native child processes, if any.
+    pub pgid: Option<sys::process::ProcessId>,
+}
+
+/// Handle to the process ID of the most recently started background job (`$!`).
+///
+/// Cloning shares the same watch channel so subshells started before a background command
+/// finishes expanding its arguments still resolve the same PID when they read `$!`.
+#[derive(Clone, Debug, Default)]
+pub enum LastBackgroundPid {
+    /// No background process ID (none started yet, or the last `&` job has no OS process).
+    #[default]
+    None,
+    /// Background task is setting up or has published its spawned process info.
+    Pending(tokio::sync::watch::Receiver<Option<JobProcessInfo>>),
+}
+
+impl LastBackgroundPid {
+    /// Waits until the background job finishes spawning (or fails) and returns its last-stage PID.
+    /// Never hangs: dropping the sender without publishing resolves immediately to `None`.
+    pub async fn resolve(&self) -> Option<sys::process::ProcessId> {
+        match self {
+            Self::None => None,
+            Self::Pending(rx) => {
+                let mut rx = rx.clone();
+                if let Ok(guard) = rx.wait_for(Option::is_some).await {
+                    return guard.as_ref().and_then(|info| info.last_pid);
+                }
+                rx.borrow().as_ref().and_then(|info| info.last_pid)
+            }
+        }
+    }
+}
+
 /// Manages the jobs that are currently managed by the shell.
 #[derive(Default)]
 pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
+    /// Exit statuses of recently completed background child PIDs, remembered for repeated
+    /// `wait <pid>` calls until cleared by bare `wait` (matching bash).
+    completed_pids: VecDeque<(sys::process::ProcessId, ExecutionExitCode)>,
 }
 
 /// Represents a task that is part of a job.
 pub enum JobTask {
     /// An external process.
     External(processes::ChildProcess),
-    /// An external process already being awaited by a background task so it is reaped promptly.
-    ExternalTask {
-        /// The process ID of the child, if known.
-        pid: Option<sys::process::ProcessId>,
-        /// The process group ID of the child, if known.
-        pgid: Option<sys::process::ProcessId>,
-        /// The task awaiting and reaping the child process.
+    /// An asynchronous pipeline running in a background task that publishes its PIDs once spawned.
+    AsyncPipeline {
+        /// Watch channel populated with spawned stage PIDs/PGID once the pipeline starts or fails.
+        info: tokio::sync::watch::Receiver<Option<JobProcessInfo>>,
+        /// The task spawning and awaiting the pipeline's stages.
         handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
     },
     /// An internal asynchronous task.
@@ -49,25 +95,54 @@ pub enum JobTaskWaitResult {
 }
 
 impl JobTask {
-    /// Returns whether the task is an external process.
-    pub const fn is_external(&self) -> bool {
-        matches!(self, Self::External(_) | Self::ExternalTask { .. })
+    /// Returns whether the task has at least one native external process.
+    pub fn is_external(&self) -> bool {
+        match self {
+            Self::External(_) => true,
+            Self::AsyncPipeline { info, .. } => {
+                info.borrow().as_ref().is_some_and(|i| !i.pids.is_empty())
+            }
+            Self::Internal(_) => false,
+        }
     }
 
-    /// Returns the process ID of this task if it is a native child process.
-    pub const fn pid(&self) -> Option<sys::process::ProcessId> {
+    /// Returns the last-stage process ID of this task if it is a native child process.
+    pub fn pid(&self) -> Option<sys::process::ProcessId> {
         match self {
             Self::External(p) => p.pid(),
-            Self::ExternalTask { pid, .. } => *pid,
+            Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.last_pid),
             Self::Internal(_) => None,
         }
     }
 
+    /// Returns all known native child process IDs belonging to this task.
+    pub fn pids(&self) -> Vec<sys::process::ProcessId> {
+        match self {
+            Self::External(p) => p.pid().into_iter().collect(),
+            Self::AsyncPipeline { info, .. } => info
+                .borrow()
+                .as_ref()
+                .map_or_else(Vec::new, |i| i.pids.clone()),
+            Self::Internal(_) => Vec::new(),
+        }
+    }
+
+    /// Returns whether this task owns the given process ID.
+    pub fn matches_pid(&self, pid: sys::process::ProcessId) -> bool {
+        match self {
+            Self::External(p) => p.pid() == Some(pid),
+            Self::AsyncPipeline { info, .. } => {
+                info.borrow().as_ref().is_some_and(|i| i.pids.contains(&pid))
+            }
+            Self::Internal(_) => false,
+        }
+    }
+
     /// Returns the process group ID of this task if it has one.
-    pub const fn pgid(&self) -> Option<sys::process::ProcessId> {
+    pub fn pgid(&self) -> Option<sys::process::ProcessId> {
         match self {
             Self::External(p) => p.pgid(),
-            Self::ExternalTask { pgid, .. } => *pgid,
+            Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.pgid),
             Self::Internal(_) => None,
         }
     }
@@ -84,7 +159,7 @@ impl JobTask {
                     processes::ProcessWaitResult::Stopped => Ok(JobTaskWaitResult::Stopped),
                 }
             }
-            Self::ExternalTask { handle, .. } | Self::Internal(handle) => {
+            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
                 Ok(JobTaskWaitResult::Completed(handle.await??))
             }
         }
@@ -97,7 +172,7 @@ impl JobTask {
     fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
         match self {
             Self::External(process) => process.poll(),
-            Self::ExternalTask { handle, .. } | Self::Internal(handle) => {
+            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
                 let checkable_handle = handle;
                 checkable_handle.now_or_never().and_then(|r| r.ok())
             }
@@ -221,24 +296,37 @@ impl JobManager {
         };
         let result = self.jobs[idx].wait().await?;
         if self.jobs[idx].tasks.is_empty() {
-            self.jobs.remove(idx);
+            let job = self.jobs.remove(idx);
+            self.record_completed_job(&job, result.exit_code);
         }
         Ok(Some(result))
     }
 
     /// Waits for the managed job containing `pid` to complete and removes it if finished.
+    /// Remembers the exit status so repeated `wait <pid>` calls return it until bare `wait`.
     pub async fn wait_for_pid(
         &mut self,
         pid: sys::process::ProcessId,
     ) -> Result<Option<ExecutionResult>, error::Error> {
-        let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) else {
-            return Ok(None);
-        };
-        let result = self.jobs[idx].wait().await?;
-        if self.jobs[idx].tasks.is_empty() {
-            self.jobs.remove(idx);
+        if let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) {
+            let result = self.jobs[idx].wait().await?;
+            if self.jobs[idx].tasks.is_empty() {
+                let job = self.jobs.remove(idx);
+                self.record_completed_job(&job, result.exit_code);
+            }
+            return Ok(Some(result));
         }
-        Ok(Some(result))
+
+        if let Some((_, exit_code)) = self
+            .completed_pids
+            .iter()
+            .rev()
+            .find(|(recorded_pid, _)| *recorded_pid == pid)
+        {
+            return Ok(Some(ExecutionResult::from(*exit_code)));
+        }
+
+        Ok(None)
     }
 
     /// Waits for all managed jobs to complete.
@@ -249,6 +337,7 @@ impl JobManager {
             let _ = job.wait().await?;
         }
 
+        self.completed_pids.clear();
         Ok(self.sweep_completed_jobs())
     }
 
@@ -260,6 +349,9 @@ impl JobManager {
         while i != self.jobs.len() {
             if let Some(result) = self.jobs[i].poll_done()? {
                 let job = self.jobs.remove(i);
+                if let Ok(exec_res) = &result {
+                    self.record_completed_job(&job, exec_res.exit_code);
+                }
                 results.push((job, result));
             } else if matches!(self.jobs[i].state, JobState::Done) {
                 // TODO(jobs): This is a workaround to remove jobs that are done but for which we
@@ -271,6 +363,16 @@ impl JobManager {
         }
 
         Ok(results)
+    }
+
+    fn record_completed_job(&mut self, job: &Job, exit_code: ExecutionExitCode) {
+        for &pid in &job.finished_pids {
+            self.completed_pids.retain(|(existing, _)| *existing != pid);
+            if self.completed_pids.len() >= MAX_COMPLETED_PIDS {
+                self.completed_pids.pop_front();
+            }
+            self.completed_pids.push_back((pid, exit_code));
+        }
     }
 
     fn sweep_completed_jobs(&mut self) -> Vec<Job> {
@@ -339,6 +441,9 @@ pub struct Job {
     /// The tasks that make up the job.
     tasks: VecDeque<JobTask>,
 
+    /// Native child PIDs collected from tasks as they finish.
+    finished_pids: Vec<sys::process::ProcessId>,
+
     /// The annotation of the job (e.g., current, previous).
     annotation: JobAnnotation,
 
@@ -377,6 +482,7 @@ impl Job {
         Self {
             id: 0,
             tasks: tasks.into_iter().collect(),
+            finished_pids: Vec::new(),
             annotation: JobAnnotation::None,
             command_line,
             state,
@@ -428,7 +534,9 @@ impl Job {
             let task = &mut self.tasks[0];
             match task.poll() {
                 Some(r) => {
-                    self.tasks.remove(0);
+                    if let Some(done_task) = self.tasks.remove(0) {
+                        self.finished_pids.extend(done_task.pids());
+                    }
                     result = Some(r);
                 }
                 None => {
@@ -452,7 +560,9 @@ impl Job {
             match task.wait().await? {
                 JobTaskWaitResult::Completed(execution_result) => {
                     result = execution_result;
-                    self.tasks.pop_front();
+                    if let Some(done_task) = self.tasks.pop_front() {
+                        self.finished_pids.extend(done_task.pids());
+                    }
                 }
                 JobTaskWaitResult::Stopped => {
                     self.state = JobState::Stopped;
@@ -553,7 +663,7 @@ impl Job {
 
     /// Returns whether any task in this job has the given process ID.
     pub fn matches_pid(&self, pid: sys::process::ProcessId) -> bool {
-        self.tasks.iter().any(|task| task.pid() == Some(pid))
+        self.tasks.iter().any(|task| task.matches_pid(pid)) || self.finished_pids.contains(&pid)
     }
 
     /// Tries to retrieve a "representative" pid for the job.
