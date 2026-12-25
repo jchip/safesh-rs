@@ -450,10 +450,15 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
     if !args.set_options.is_empty() {
         let set_cmd = format!("set {}", args.set_options.join(" "));
         let params = shell.default_exec_params();
-        let _ = shell
+        // A failed `set` stops at the bad option and skips the ones after it, such as `-n`.
+        // Nothing may run then, as with bash.
+        let r = shell
             .run_string(set_cmd, &brush_core::SourceInfo::default(), &params)
             .await
             .map_err(|e| ExecError::Setup(e.to_string()))?;
+        if u8::from(r.exit_code) != 0 {
+            return Err(ExecError::Setup("invalid shell option".to_string()));
+        }
     }
 
     let result = match (&args.command, &args.script) {

@@ -278,3 +278,23 @@ fn timeout_builtin_chained_command() {
     assert!(r.stdout.contains("step1"), "{}", r.stdout);
     assert!(r.stdout.contains("step2"), "{}", r.stdout);
 }
+
+/// `-n` only checks syntax: nothing may run, whatever options stand beside it.
+#[test]
+fn syntax_check_never_runs_with_a_bad_option() {
+    let e = Env::new();
+    script(&e, "s.sh", "echo RAN; echo ran > marker.txt\n");
+    for cmd in [
+        "bash -o nosuchopt -n s.sh",
+        "bash -n -o nosuchopt s.sh",
+        "bash -o pipefail -o nosuchopt -n s.sh",
+        "bash -n s.sh",
+        "bash -o pipefail -n s.sh",
+        "bash -n -c 'echo RAN'",
+        "bash -o nosuchopt -n -c 'echo RAN'",
+    ] {
+        let r = e.hook_run(cmd);
+        assert!(!r.stdout.contains("RAN"), "{cmd}: ran: {}", r.stdout);
+    }
+    assert_absent(e.proj.join("marker.txt"));
+}
