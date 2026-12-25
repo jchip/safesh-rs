@@ -112,6 +112,16 @@ impl ChildProcess {
         }
     }
 
+    /// Waits for the child process to exit directly, without listening for interactive
+    /// job-control stop signals. Used for background jobs so the child is reaped promptly.
+    pub(crate) async fn wait_to_completion(self) -> Result<ExecutionResult, error::Error> {
+        self.exec_future
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Returns whether the process has stopped, consuming its stop status.
     fn poll_for_stop(&self) -> Result<bool, error::Error> {
         match self.pid {

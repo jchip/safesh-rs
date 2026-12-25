@@ -27,6 +27,15 @@ pub struct JobManager {
 pub enum JobTask {
     /// An external process.
     External(processes::ChildProcess),
+    /// An external process already being awaited by a background task so it is reaped promptly.
+    ExternalTask {
+        /// The process ID of the child, if known.
+        pid: Option<sys::process::ProcessId>,
+        /// The process group ID of the child, if known.
+        pgid: Option<sys::process::ProcessId>,
+        /// The task awaiting and reaping the child process.
+        handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
+    },
     /// An internal asynchronous task.
     Internal(tasks::TaskHandle<Result<ExecutionResult, error::Error>>),
 }
@@ -42,7 +51,25 @@ pub enum JobTaskWaitResult {
 impl JobTask {
     /// Returns whether the task is an external process.
     pub const fn is_external(&self) -> bool {
-        matches!(self, Self::External(_))
+        matches!(self, Self::External(_) | Self::ExternalTask { .. })
+    }
+
+    /// Returns the process ID of this task if it is a native child process.
+    pub const fn pid(&self) -> Option<sys::process::ProcessId> {
+        match self {
+            Self::External(p) => p.pid(),
+            Self::ExternalTask { pid, .. } => *pid,
+            Self::Internal(_) => None,
+        }
+    }
+
+    /// Returns the process group ID of this task if it has one.
+    pub const fn pgid(&self) -> Option<sys::process::ProcessId> {
+        match self {
+            Self::External(p) => p.pgid(),
+            Self::ExternalTask { pgid, .. } => *pgid,
+            Self::Internal(_) => None,
+        }
     }
 
     /// Waits for the task to complete. Returns the result of the wait.
@@ -57,7 +84,9 @@ impl JobTask {
                     processes::ProcessWaitResult::Stopped => Ok(JobTaskWaitResult::Stopped),
                 }
             }
-            Self::Internal(handle) => Ok(JobTaskWaitResult::Completed(handle.await??)),
+            Self::ExternalTask { handle, .. } | Self::Internal(handle) => {
+                Ok(JobTaskWaitResult::Completed(handle.await??))
+            }
         }
     }
 
@@ -68,7 +97,7 @@ impl JobTask {
     fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
         match self {
             Self::External(process) => process.poll(),
-            Self::Internal(handle) => {
+            Self::ExternalTask { handle, .. } | Self::Internal(handle) => {
                 let checkable_handle = handle;
                 checkable_handle.now_or_never().and_then(|r| r.ok())
             }
@@ -157,6 +186,59 @@ impl JobManager {
                 None
             }
         }
+    }
+
+    /// Waits for the managed job matching `job_spec` to complete and removes it if finished.
+    pub async fn wait_for_job_spec(
+        &mut self,
+        job_spec: &str,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        let Some(remainder) = job_spec.strip_prefix('%') else {
+            return Ok(None);
+        };
+        let idx = match remainder {
+            "%" | "+" => self
+                .jobs
+                .iter()
+                .position(|j| matches!(j.annotation, JobAnnotation::Current)),
+            "-" => self
+                .jobs
+                .iter()
+                .position(|j| matches!(j.annotation, JobAnnotation::Previous)),
+            s if s.chars().all(char::is_numeric) => {
+                let Ok(id) = s.parse::<usize>() else {
+                    return Ok(None);
+                };
+                self.jobs.iter().position(|j| j.id == id)
+            }
+            _ => {
+                tracing::warn!(target: trace_categories::UNIMPLEMENTED, "unimplemented: job spec naming command: '{job_spec}'");
+                None
+            }
+        };
+        let Some(idx) = idx else {
+            return Ok(None);
+        };
+        let result = self.jobs[idx].wait().await?;
+        if self.jobs[idx].tasks.is_empty() {
+            self.jobs.remove(idx);
+        }
+        Ok(Some(result))
+    }
+
+    /// Waits for the managed job containing `pid` to complete and removes it if finished.
+    pub async fn wait_for_pid(
+        &mut self,
+        pid: sys::process::ProcessId,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) else {
+            return Ok(None);
+        };
+        let result = self.jobs[idx].wait().await?;
+        if self.jobs[idx].tasks.is_empty() {
+            self.jobs.remove(idx);
+        }
+        Ok(Some(result))
     }
 
     /// Waits for all managed jobs to complete.
@@ -366,11 +448,11 @@ impl Job {
     pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
         let mut result = ExecutionResult::success();
 
-        while let Some(task) = self.tasks.back_mut() {
+        while let Some(task) = self.tasks.front_mut() {
             match task.wait().await? {
                 JobTaskWaitResult::Completed(execution_result) => {
                     result = execution_result;
-                    self.tasks.pop_back();
+                    self.tasks.pop_front();
                 }
                 JobTaskWaitResult::Stopped => {
                     self.state = JobState::Stopped;
@@ -463,19 +545,21 @@ impl Job {
         Ok(())
     }
 
+    /// Returns the process ID of the last task in the job, if it is a native child process.
+    /// In bash, `$!` expands to the PID of the last command in an asynchronous pipeline.
+    pub fn last_pid(&self) -> Option<sys::process::ProcessId> {
+        self.tasks.back().and_then(JobTask::pid)
+    }
+
+    /// Returns whether any task in this job has the given process ID.
+    pub fn matches_pid(&self, pid: sys::process::ProcessId) -> bool {
+        self.tasks.iter().any(|task| task.pid() == Some(pid))
+    }
+
     /// Tries to retrieve a "representative" pid for the job.
     pub fn representative_pid(&self) -> Option<sys::process::ProcessId> {
-        for task in &self.tasks {
-            match task {
-                JobTask::External(p) => {
-                    if let Some(pid) = p.pid() {
-                        return Some(pid);
-                    }
-                }
-                JobTask::Internal(_) => (),
-            }
-        }
-        None
+        self.last_pid()
+            .or_else(|| self.tasks.iter().find_map(JobTask::pid))
     }
 
     /// Tries to retrieve the process group ID (PGID) of the job: that of its own process group,
@@ -488,9 +572,6 @@ impl Job {
     /// Returns the job's own process group, if it has one: under job control, its processes
     /// run in a group of their own, which needn't be led by the first of them.
     fn own_process_group(&self) -> Option<sys::process::ProcessId> {
-        self.tasks.iter().find_map(|task| match task {
-            JobTask::External(child) => child.pgid(),
-            JobTask::Internal(_) => None,
-        })
+        self.tasks.iter().find_map(JobTask::pgid)
     }
 }

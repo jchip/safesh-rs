@@ -6,6 +6,7 @@
 
 mod args;
 mod builtin_timeout;
+mod builtin_wait;
 mod shebang;
 
 use std::io::{self, Write as _};
@@ -437,6 +438,10 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
         .builtin(
             "timeout",
             brush_core::builtins::Registration::of::<builtin_timeout::TimeoutCommand>(),
+        )
+        .builtin(
+            "wait",
+            brush_core::builtins::Registration::of::<builtin_wait::WaitCommand>(),
         )
         .build()
         .await

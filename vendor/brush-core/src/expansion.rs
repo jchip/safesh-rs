@@ -2084,9 +2084,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 Expansion::from(std::process::id().to_string())
             }
             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
-                if let Some(job) = self.shell.jobs().current_job()
-                    && let Some(pid) = job.representative_pid()
-                {
+                if let Some(pid) = self.shell.last_background_pid() {
                     return Expansion::from(pid.to_string());
                 }
                 Expansion::from(String::new())

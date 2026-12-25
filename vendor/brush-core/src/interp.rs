@@ -251,14 +251,17 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
-                let job = spawn_async_ao_list_in_task(ao_list, shell, params);
-                let job_formatted = job.to_pid_style_string();
+                if !shell.options().do_not_execute_commands {
+                    let job = spawn_async_ao_list(ao_list, shell, params).await?;
+                    let job_formatted = job.to_pid_style_string();
 
-                if shell.options().interactive && !shell.is_subshell() {
-                    writeln!(params.stderr(shell), "{job_formatted}")?;
+                    if shell.options().interactive && !shell.is_subshell() {
+                        writeln!(params.stderr(shell), "{job_formatted}")?;
+                    }
                 }
 
                 result = ExecutionResult::success();
+                shell.set_last_exit_status(0);
             } else {
                 result = ao_list.execute(shell, params).await?;
 
@@ -291,6 +294,81 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
         let result = compound.execute(&mut shell, &params).await;
         Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
     })
+}
+
+async fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
+    ao_list: &ast::AndOrList,
+    shell: &'a mut Shell<SE>,
+    params: &ExecutionParameters,
+) -> Result<&'a jobs::Job, error::Error> {
+    if !ao_list.additional.is_empty() || ao_list.first.timed.is_some() {
+        shell.set_last_background_pid(None);
+        return Ok(spawn_async_ao_list_in_task(ao_list, shell, params));
+    }
+
+    let pipeline = &ao_list.first;
+    let mut bg_shell = shell.clone();
+    let mut bg_params = params.clone();
+
+    // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
+    bg_shell.options_mut().interactive = false;
+
+    // Redirect stdin to null, per spec.
+    if let Ok(null) = openfiles::null() {
+        bg_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
+    }
+
+    let spawn_results =
+        spawn_pipeline_processes_impl(pipeline, &mut bg_shell, &bg_params, true).await?;
+
+    let bang = pipeline.bang;
+    let last_idx = spawn_results.len().saturating_sub(1);
+    let mut tasks = Vec::with_capacity(spawn_results.len());
+
+    for (idx, spawn_result) in spawn_results.into_iter().enumerate() {
+        let invert = bang && idx == last_idx;
+        let task = match spawn_result {
+            ExecutionSpawnResult::StartedProcess(child) => {
+                let pid = child.pid();
+                let pgid = child.pgid();
+                let handle = shell.task_spawner().spawn(async move {
+                    let mut res = child.wait_to_completion().await?;
+                    if invert {
+                        res.exit_code =
+                            ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
+                    }
+                    Ok(res)
+                });
+                jobs::JobTask::ExternalTask { pid, pgid, handle }
+            }
+            ExecutionSpawnResult::StartedTask(handle) => {
+                if invert {
+                    let wrapped = shell.task_spawner().spawn(async move {
+                        let mut res = handle.await??;
+                        res.exit_code =
+                            ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
+                        Ok(res)
+                    });
+                    jobs::JobTask::Internal(wrapped)
+                } else {
+                    jobs::JobTask::Internal(handle)
+                }
+            }
+            ExecutionSpawnResult::Completed(mut res) => {
+                if invert {
+                    res.exit_code = ExecutionExitCode::from(if res.is_success() { 1 } else { 0 });
+                }
+                jobs::JobTask::Internal(shell.task_spawner().spawn(async move { Ok(res) }))
+            }
+        };
+        tasks.push(task);
+    }
+
+    let job = jobs::Job::new(tasks, ao_list.to_string(), jobs::JobState::Running);
+    let last_pid = job.last_pid();
+    shell.set_last_background_pid(last_pid);
+
+    Ok(shell.jobs_mut().add_as_current(job))
 }
 
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
@@ -485,6 +563,15 @@ async fn spawn_pipeline_processes(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
 ) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
+    spawn_pipeline_processes_impl(pipeline, shell, params, false).await
+}
+
+async fn spawn_pipeline_processes_impl(
+    pipeline: &ast::Pipeline,
+    shell: &mut Shell<impl extensions::ShellExtensions>,
+    params: &ExecutionParameters,
+    force_subshell: bool,
+) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
     let pipeline_len = pipeline.seq.len();
     let mut pipe_readers = vec![];
     let mut pipe_writers = vec![];
@@ -516,10 +603,11 @@ async fn spawn_pipeline_processes(
         // Otherwise, we spawn a separate subshell for each command in the pipeline.
         //
 
-        let run_in_current_shell = pipeline_len == 1
-            || (current_pipeline_index == pipeline_len - 1
-                && shell.options().run_last_pipeline_cmd_in_current_shell
-                && !shell.options().enable_job_control);
+        let run_in_current_shell = !force_subshell
+            && (pipeline_len == 1
+                || (current_pipeline_index == pipeline_len - 1
+                    && shell.options().run_last_pipeline_cmd_in_current_shell
+                    && !shell.options().enable_job_control));
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
