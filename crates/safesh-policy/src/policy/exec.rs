@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{Policy, is_hard_denied_command};
-use crate::effect::{Access, Decision};
+use crate::effect::{Access, Decision, Reason};
 use crate::paths::{has_path_sep, resolve_lexical};
 use crate::rules::{self, RuleAction};
 use crate::spec::{self, Item};
@@ -124,9 +124,10 @@ impl Policy {
     }
 
     /// The run decision for `interpreter`'s script, made absolute, in place of the interpreter's
-    /// own. It decides like running the file directly: project roots, scratchpad, grants. `None`
-    /// when the script is not an existing file, or when `interpreter` is a path other than the
-    /// program its name finds on PATH (D2).
+    /// own. It decides like running the file directly: project roots, scratchpad, grants. A
+    /// missing operand counts when it looks like a script path, since the same command may write
+    /// it first. `None` for a dir, for a missing operand that doesn't look like a script, or when
+    /// `interpreter` is a path other than the program its name finds on PATH (D2).
     fn check_script(
         &self,
         interpreter: &str,
@@ -140,10 +141,19 @@ impl Policy {
             return None;
         }
         let abs = resolve_lexical(&cwd_s, script);
-        if !Path::new(&abs).is_file() {
+        let path = Path::new(&abs);
+        let missing = !path.exists();
+        if (missing && !looks_like_script(script)) || (!missing && !path.is_file()) {
             return None;
         }
-        let decision = self.check_run(&abs, cwd);
+        let decision = match self.check_run(&abs, cwd) {
+            // Not written yet. The gate checks it again right before it runs.
+            Decision::Deny {
+                resolved,
+                reason: Reason::NotFound,
+            } if missing => Decision::Allow { resolved },
+            d => d,
+        };
         Some((abs, decision))
     }
 
@@ -173,4 +183,13 @@ impl Policy {
     pub fn check_pipeline(&self, stages: &[Vec<String>]) -> Option<RuleAction> {
         rules::evaluate_pipeline(&self.rules, stages)
     }
+}
+
+/// A path-like operand, or one with a JS or TS extension.
+fn looks_like_script(operand: &str) -> bool {
+    const EXTS: [&str; 8] = ["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
+    has_path_sep(operand)
+        || Path::new(operand)
+            .extension()
+            .is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }

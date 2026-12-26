@@ -37,6 +37,15 @@ fn hook_allows_project_script_and_asks_about_outside_script() {
 
 #[test]
 #[cfg_attr(windows, ignore = "the fake node is a #! script")]
+fn hook_allows_a_project_script_the_same_command_writes() {
+    let (e, _) = node_env();
+    let r = e.hook_run("printf 'x' > gen.mjs && node gen.mjs");
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("RAN node"), "{}", r.stdout);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "the fake node is a #! script")]
 fn runtime_gate_judges_the_script() {
     let (e, evil) = node_env();
     // The name is only known at runtime, so the gate decides.

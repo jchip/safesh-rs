@@ -358,12 +358,26 @@ fn wrapped_interpreter_judges_the_script() {
 }
 
 #[test]
-fn missing_script_asks_about_the_interpreter() {
+fn missing_operand_that_is_not_script_like_asks_about_the_interpreter() {
     let fx = fix();
     let p = pol(&fx, &[]);
-    assert_eq!(asks(&p, &["node", "nope.js"], None, &fx.proj), ["node"]);
+    assert_eq!(asks(&p, &["node", "nope"], None, &fx.proj), ["node"]);
     // A dir is not a script file.
     assert_eq!(asks(&p, &["node", "."], None, &fx.proj), ["node"]);
+}
+
+#[test]
+fn script_not_written_yet_is_judged_by_its_path() {
+    // The same command may write the script first; the gate checks it again before it runs.
+    let fx = fix();
+    let p = pol(&fx, &[]);
+    for name in INTERPRETERS {
+        for argv in [script_forms(name, "gen.mjs"), script_forms(name, "sub/gen")].concat() {
+            assert!(asks(&p, &argv_refs(&argv), None, &fx.proj).is_empty(), "{argv:?}");
+        }
+    }
+    let missing = path_str(&fx.outside.with_file_name("gen.ts"));
+    assert_eq!(asks(&p, &["node", &missing], None, &fx.proj), [missing]);
 }
 
 #[test]
