@@ -5,6 +5,7 @@
 //! A denial prints the gate's message and stops the whole run with status 126.
 
 mod args;
+#[cfg(unix)]
 mod builtin_kill;
 mod builtin_timeout;
 mod builtin_wait;
@@ -428,18 +429,21 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
             window,
         })),
     };
-    let mut shell = brush_core::Shell::builder_with_extensions::<Extensions>()
+    let builder = brush_core::Shell::builder_with_extensions::<Extensions>()
         .process_launcher(launcher)
         .profile(brush_core::ProfileLoadBehavior::Skip)
         .rc(brush_core::RcLoadBehavior::Skip)
         .command_string_mode(args.command.is_some())
         .shell_name(args.shell_name.clone())
         .shell_args(args.positional.clone())
-        .default_builtins(BuiltinSet::BashMode)
-        .builtin(
-            "kill",
-            brush_core::builtins::Registration::of::<builtin_kill::KillCommand>(),
-        )
+        .default_builtins(BuiltinSet::BashMode);
+    // brush has `kill` on Unix only. Elsewhere it stays an external program, behind the gate.
+    #[cfg(unix)]
+    let builder = builder.builtin(
+        "kill",
+        brush_core::builtins::Registration::of::<builtin_kill::KillCommand>(),
+    );
+    let mut shell = builder
         .builtin(
             "timeout",
             brush_core::builtins::Registration::of::<builtin_timeout::TimeoutCommand>(),

@@ -1,14 +1,16 @@
 //! Built-in `kill` command that safely handles synthetic PIDs for in-process background jobs.
 //!
-//! Synthetic PIDs (`>= SYNTHETIC_PID_BASE`) and their negative group forms (`<= -SYNTHETIC_PID_BASE`)
-//! are never forwarded to OS `kill()`. Positive synthetic PIDs check or end the matching in-process
-//! job inside safesh; negative synthetic PIDs fail clearly without signaling anything outside safesh.
+//! Synthetic PIDs (`>= SYNTHETIC_PID_BASE`) are never forwarded to OS `kill()`; they check or end the
+//! matching in-process job inside safesh.
+//!
+//! Every negative target (`-PID` for a process group, `-1` for every process) is refused, whatever
+//! the signal: the policy gate does not see this builtin, so nobody would be asked.
 
 use std::io::Write;
 
 use brush_core::builtins::{ContentOptions, ContentType, Invocation, ParseArgs, UsageError};
 use brush_core::commands::ExecutionContext;
-use brush_core::jobs::{SYNTHETIC_PID_BASE, SyntheticKillOutcome, is_synthetic_pid};
+use brush_core::jobs::{SyntheticKillOutcome, is_synthetic_pid};
 use brush_core::results::{ExecutionExitCode, ExecutionResult};
 use brush_core::traps::TrapSignal;
 use brush_core::{Error, sys};
@@ -33,14 +35,8 @@ impl KillCommand {
     }
 }
 
-#[cfg(unix)]
 fn default_signal() -> Option<TrapSignal> {
     TrapSignal::try_from("SIGTERM").ok()
-}
-
-#[cfg(not(unix))]
-fn default_signal() -> Option<TrapSignal> {
-    None
 }
 
 fn parse_signal_name(spec: &str) -> Result<(bool, Option<TrapSignal>), String> {
@@ -197,8 +193,23 @@ impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for Kill
             return Ok(ExecutionExitCode::InvalidUsage.into());
         }
 
+        // Jobs share one runtime thread. Without this, `while kill -0 $p; do :; done` never lets
+        // the job finish or its child be reaped.
+        tokio::task::yield_now().await;
+
         let mut overall = ExecutionResult::success();
         for target in &self.targets {
+            // Checked on the text, so `-0` (this process group) is refused too.
+            if target.starts_with('-') {
+                writeln!(
+                    context.stderr(),
+                    "{}: ({target}) - negative targets (process groups, or -1 for every process) are not allowed",
+                    context.command_name
+                )?;
+                overall = ExecutionResult::general_error();
+                continue;
+            }
+
             if target.starts_with('%') {
                 if let Some(job) = context.shell.jobs_mut().resolve_job_spec(target) {
                     if self.signal_zero {
@@ -269,16 +280,6 @@ impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for Kill
                         overall = ExecutionResult::general_error();
                     }
                 }
-                continue;
-            }
-
-            if pid <= -SYNTHETIC_PID_BASE {
-                writeln!(
-                    context.stderr(),
-                    "{}: ({pid}) - cannot signal process group of internal shell job",
-                    context.command_name
-                )?;
-                overall = ExecutionResult::general_error();
                 continue;
             }
 

@@ -832,7 +832,7 @@ wait $canary 2>/dev/null || true
     assert_ne!(field(&r.stdout, "neg_kill_rc"), "0");
     assert_ne!(field(&r.stdout, "neg2_kill_rc"), "0");
     assert!(
-        field(&r.stdout, "neg_err").contains("cannot signal process group"),
+        field(&r.stdout, "neg_err").contains("negative targets"),
         "negative synthetic pid should print a clear error: {}",
         field(&r.stdout, "neg_err")
     );
@@ -863,4 +863,70 @@ wait $canary 2>/dev/null || true
         .output()
         .expect("/bin/kill negative");
     assert!(!bin_kill_neg.status.success());
+}
+
+/// Only ever sends signal 0 to `-1`: a real signal there would reach every process of the user.
+#[cfg(unix)]
+#[test]
+fn kill_refuses_every_negative_target_and_own_process_group_survives() {
+    use std::os::unix::process::CommandExt as _;
+
+    let e = Env::new();
+    let mut victim = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn victim");
+    let pid = victim.id();
+
+    let mut commands: Vec<String> = [
+        "kill -- -P",
+        "kill -TERM -P",
+        "kill -9 -P",
+        "kill -0 -P",
+        "kill -s TERM -P",
+        "kill -s KILL -- -P",
+        "kill -n 9 -P",
+        "command kill -9 -P",
+        "builtin kill -- -P",
+        "eval 'kill -9 -P'",
+        "bash -c 'kill -9 -P'",
+    ]
+    .iter()
+    .map(|c| c.replace("-P", &format!("-{pid}")))
+    .collect();
+    commands.extend(["kill -0 -1", "kill -s 0 -- -1", "kill -n 0 -1", "kill -0 -- -0"].map(String::from));
+
+    let mut problems = Vec::new();
+    for c in &commands {
+        let r = hook_run(&e, c);
+        if r.code != 1 || !r.stderr.contains("negative targets") {
+            problems.push(format!("{c}: rc={} stderr={:?}", r.code, r.stderr));
+        }
+        if victim.try_wait().expect("try_wait").is_some() {
+            problems.push(format!("{c}: ended the process group"));
+            break;
+        }
+    }
+
+    // Control: the same victim does end when it is named by its PID.
+    let control = hook_run(&e, &format!("kill -9 -- {pid}"));
+    let _ = victim.kill();
+    victim.wait().expect("wait victim");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(control.code, 0, "stderr={}", control.stderr);
+}
+
+/// `while kill -0 $p; do :; done` must give the job a chance to finish.
+#[cfg(unix)]
+#[test]
+fn busy_kill_zero_loop_ends_when_the_job_ends() {
+    let e = Env::new();
+    for (job, want) in [("( sleep 0.3; exit 3 )", "3"), ("sleep 0.3", "0")] {
+        let script = format!(
+            "{job} & p=$!; while kill -0 $p 2>/dev/null; do :; done; wait $p; echo \"w=$?\""
+        );
+        let r = hook_run_timed(&e, &script, Duration::from_secs(5));
+        assert_eq!(field(&r.stdout, "w"), want, "job={job} stderr={}", r.stderr);
+    }
 }
