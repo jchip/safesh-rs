@@ -9,6 +9,9 @@ use crate::effect::Access;
 pub enum Item {
     /// A program to run, as written (`git`, `./tool`, `/usr/bin/env`). Wrappers yield their inner program too.
     Run(String),
+    /// An interpreter given a script operand (`node app.js`). The policy judges the script when it
+    /// is an existing file, else `program` as a plain [`Item::Run`].
+    RunScript { program: String, script: String },
     /// A path argument, relative to the exec cwd unless absolute.
     Path { path: String, access: Access },
     /// A path to delete, or to move away. `filtered` means only some files below it go, as in `find . -name x -delete`.
@@ -243,7 +246,13 @@ fn run(full: &[String], nested: bool) -> Out {
     let name = base(prog);
     let args = &full[1..];
     if nested || !matches!(name, "bash" | "sh" | "dash" | "zsh") {
-        out.items.push(Item::Run(prog.clone()));
+        out.items.push(match interp_script(name, args) {
+            Some(script) => Item::RunScript {
+                program: prog.clone(),
+                script,
+            },
+            None => Item::Run(prog.clone()),
+        });
     }
     // Only the engine may start safesh: it sets the run's trusted env over the script's. A
     // wrapper passes the script's env through, so a fake `HOME` would pick the policy.
@@ -292,6 +301,313 @@ fn run(full: &[String], nested: bool) -> Out {
         out.unreadable(name);
     }
     out
+}
+
+// ---------------------------------------------------------------- interpreters
+
+/// Enough option syntax of a script interpreter to find its script operand.
+struct Interp {
+    /// Long options (no `--`) that take the next arg unless written `--name=value`.
+    long_val: &'static [&'static [&'static str]],
+    /// Short options that take the rest of the cluster, else the next arg.
+    short_val: &'static str,
+    /// Options that mean no script file runs: inline code, package scripts, a test runner.
+    long_none: &'static [&'static str],
+    short_none: &'static str,
+}
+
+const NODE_VAL: &[&str] = &[
+    "allow-fs-read",
+    "allow-fs-write",
+    "build-snapshot-config",
+    "conditions",
+    "cpu-prof-dir",
+    "cpu-prof-interval",
+    "cpu-prof-name",
+    "debug-port",
+    "diagnostic-dir",
+    "disable-proto",
+    "disable-warning",
+    "dns-result-order",
+    "env-file",
+    "env-file-if-exists",
+    "experimental-config-file",
+    "experimental-loader",
+    "experimental-package-map",
+    "experimental-sea-config",
+    "experimental-test-isolation",
+    "experimental-test-tag-filter",
+    "heap-prof-dir",
+    "heap-prof-interval",
+    "heap-prof-name",
+    "heapsnapshot-near-heap-limit",
+    "heapsnapshot-signal",
+    "icu-data-dir",
+    "import",
+    "input-type",
+    "inspect-port",
+    "inspect-publish-uid",
+    "loader",
+    "localstorage-file",
+    "max-http-header-size",
+    "max-old-space-size-percentage",
+    "network-family-autoselection-attempt-timeout",
+    "openssl-config",
+    "redirect-warnings",
+    "report-dir",
+    "report-directory",
+    "report-filename",
+    "report-signal",
+    "require",
+    "secure-heap",
+    "secure-heap-min",
+    "snapshot-blob",
+    "test-concurrency",
+    "test-coverage-branches",
+    "test-coverage-exclude",
+    "test-coverage-functions",
+    "test-coverage-include",
+    "test-coverage-lines",
+    "test-global-setup",
+    "test-isolation",
+    "test-name-pattern",
+    "test-random-seed",
+    "test-reporter",
+    "test-reporter-destination",
+    "test-rerun-failures",
+    "test-shard",
+    "test-skip-pattern",
+    "test-timeout",
+    "title",
+    "tls-cipher-list",
+    "tls-keylog",
+    "trace-event-categories",
+    "trace-event-file-pattern",
+    "trace-require-module",
+    "unhandled-rejections",
+    "use-largepages",
+    "v8-pool-size",
+    "watch-kill-signal",
+    "watch-path",
+];
+
+const NODE: Interp = Interp {
+    long_val: &[NODE_VAL],
+    short_val: "rC",
+    long_none: &["eval", "print", "run", "test", "interactive"],
+    short_none: "epi",
+};
+
+/// tsx takes node's options plus its own.
+const TSX: Interp = Interp {
+    long_val: &[NODE_VAL, &["tsconfig", "include", "exclude", "ignore"]],
+    ..NODE
+};
+
+const DENO: Interp = Interp {
+    long_val: &[&[
+        "cert",
+        "conditions",
+        "config",
+        "ext",
+        "import-map",
+        "location",
+        "lock",
+        "minimum-dependency-age",
+        "preload",
+        "require",
+        "seed",
+    ]],
+    short_val: "c",
+    long_none: &[],
+    short_none: "",
+};
+
+const DENO_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "approve-scripts",
+    "audit",
+    "bench",
+    "bundle",
+    "cache",
+    "check",
+    "clean",
+    "compile",
+    "completions",
+    "coverage",
+    "deploy",
+    "doc",
+    "eval",
+    "fmt",
+    "help",
+    "i",
+    "info",
+    "init",
+    "install",
+    "jupyter",
+    "lint",
+    "lsp",
+    "outdated",
+    "publish",
+    "remove",
+    "repl",
+    "serve",
+    "task",
+    "test",
+    "types",
+    "uninstall",
+    "update",
+    "upgrade",
+    "vendor",
+    "x",
+];
+
+const BUN: Interp = Interp {
+    long_val: &[&[
+        "conditions",
+        "config",
+        "console-depth",
+        "cpu-prof-dir",
+        "cpu-prof-interval",
+        "cpu-prof-name",
+        "cron-period",
+        "cron-title",
+        "define",
+        "disable-warning",
+        "dns-result-order",
+        "drop",
+        "elide-lines",
+        "env-file",
+        "extension-order",
+        "feature",
+        "fetch-preconnect",
+        "heap-prof-dir",
+        "heap-prof-interval",
+        "heap-prof-name",
+        "import",
+        "install",
+        "jsx-factory",
+        "jsx-fragment",
+        "jsx-import-source",
+        "jsx-runtime",
+        "loader",
+        "main-fields",
+        "max-http-header-size",
+        "port",
+        "preload",
+        "redirect-warnings",
+        "require",
+        "shell",
+        "title",
+        "tsconfig-override",
+        "unhandled-rejections",
+        "user-agent",
+        "watch-kill-signal",
+    ]],
+    short_val: "rcdl",
+    // `--cwd` moves where the script is found; `--filter` runs package scripts.
+    long_none: &["eval", "print", "cwd", "filter", "workspaces"],
+    short_none: "epF",
+};
+
+const BUN_SUBCOMMANDS: &[&str] = &[
+    "a",
+    "add",
+    "audit",
+    "build",
+    "c",
+    "check",
+    "completions",
+    "create",
+    "dedupe",
+    "discord",
+    "exec",
+    "feedback",
+    "fmt",
+    "help",
+    "i",
+    "info",
+    "init",
+    "install",
+    "link",
+    "outdated",
+    "patch",
+    "patch-commit",
+    "pm",
+    "prune",
+    "publish",
+    "remove",
+    "repl",
+    "rm",
+    "test",
+    "unlink",
+    "update",
+    "upgrade",
+    "why",
+    "x",
+];
+
+/// The script `node`, `bun`, `deno` or `tsx` would run, as written. `None` for inline code, a
+/// subcommand other than running a script, or an argv shape we can't read.
+fn interp_script(name: &str, args: &[String]) -> Option<String> {
+    let (syn, subcommands, run_word): (&Interp, &[&str], &str) = match name {
+        "node" => (&NODE, &[], ""),
+        "tsx" => (&TSX, &[], "watch"),
+        "bun" => (&BUN, BUN_SUBCOMMANDS, "run"),
+        "deno" => (&DENO, DENO_SUBCOMMANDS, "run"),
+        _ => return None,
+    };
+    let (first, rest) = interp_operand(args, syn)?;
+    if !run_word.is_empty() && first == run_word {
+        return interp_operand(rest, syn).map(|(script, _)| script.to_string());
+    }
+    if subcommands.contains(&first) {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+/// The first operand after the options and the args after it. `None` when there is none or an
+/// option says no script file runs.
+fn interp_operand<'a>(args: &'a [String], syn: &Interp) -> Option<(&'a str, &'a [String])> {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            return args.get(i).map(|s| (s.as_str(), &args[i + 1..]));
+        }
+        if a == "-" {
+            return None;
+        }
+        if let Some(body) = a.strip_prefix("--") {
+            let (name, has_val) = body
+                .split_once('=')
+                .map_or((body, false), |(n, _)| (n, true));
+            if syn.long_none.contains(&name) {
+                return None;
+            }
+            if !has_val && syn.long_val.iter().any(|l| l.contains(&name)) {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(body) = a.strip_prefix('-') {
+            for (j, c) in body.char_indices() {
+                if syn.short_none.contains(c) {
+                    return None;
+                }
+                if syn.short_val.contains(c) {
+                    if j + c.len_utf8() == body.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        return Some((a.as_str(), &args[i..]));
+    }
+    None
 }
 
 // ---------------------------------------------------------------- shells
@@ -1172,7 +1488,10 @@ fn env(args: &[String], out: &mut Out) -> Option<()> {
     let mut inner = run(rest, true);
     if let Some(dir) = p.last(&["-C", "--chdir"]) {
         for item in &mut inner.items {
-            if let Item::Path { path, .. } | Item::Delete { path, .. } = item {
+            if let Item::Path { path, .. }
+            | Item::Delete { path, .. }
+            | Item::RunScript { script: path, .. } = item
+            {
                 *path = join(dir, path);
             }
         }

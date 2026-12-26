@@ -1607,3 +1607,77 @@ fn shells_under_wrappers_get_a_run_check() {
     let top: Vec<String> = ["bash", "-c", "ls"].into_iter().map(String::from).collect();
     assert!(safesh_policy::spec::interpret(&top).is_empty());
 }
+
+// ------------------------------------------------------------ interpreters
+
+fn script(program: &str, script: &str) -> Item {
+    Item::RunScript {
+        program: program.to_string(),
+        script: script.to_string(),
+    }
+}
+
+#[test]
+fn interpreter_script_operand() {
+    assert_eq!(
+        go(&["node", "app.js", "--port", "1"]),
+        [script("node", "app.js")]
+    );
+    assert_eq!(
+        go(&["/usr/bin/node", "-r", "x", "--import=y", "app.js"]),
+        [script("/usr/bin/node", "app.js")]
+    );
+    assert_eq!(go(&["node", "-Cdev", "app.js"]), [script("node", "app.js")]);
+    assert_eq!(go(&["node", "--", "app.js"]), [script("node", "app.js")]);
+    assert_eq!(
+        go(&["tsx", "watch", "--include", "src", "a.ts"]),
+        [script("tsx", "a.ts")]
+    );
+    assert_eq!(
+        go(&["bun", "run", "--hot", "a.ts"]),
+        [script("bun", "a.ts")]
+    );
+    assert_eq!(go(&["bun", "a.ts"]), [script("bun", "a.ts")]);
+    assert_eq!(
+        go(&["deno", "run", "-A", "-c", "x.json", "a.ts"]),
+        [script("deno", "a.ts")]
+    );
+    assert_eq!(go(&["deno", "a.ts"]), [script("deno", "a.ts")]);
+    // `bun run <name>` stays a script item; the policy checks whether it is a file.
+    assert_eq!(go(&["bun", "run", "dev"]), [script("bun", "dev")]);
+}
+
+#[test]
+fn interpreter_without_script_is_a_plain_run() {
+    let cases: &[&[&str]] = &[
+        &["node"],
+        &["node", "-e", "1"],
+        &["node", "-pe", "1"],
+        &["node", "--print=1"],
+        &["node", "-"],
+        &["node", "--test", "a.js"],
+        &["node", "-r", "x"],
+        &["deno", "fmt", "a.ts"],
+        &["deno", "eval", "1"],
+        &["deno", "run"],
+        &["bun", "x", "vite"],
+        &["bun", "install"],
+        &["bun", "--cwd", "sub", "a.ts"],
+        &["tsx", "-e", "1"],
+    ];
+    for argv in cases {
+        assert_eq!(go(argv), [run(argv[0])], "{argv:?}");
+    }
+}
+
+#[test]
+fn wrapped_interpreter_keeps_its_script() {
+    assert_eq!(
+        go(&["env", "-C", "sub", "node", "a.js"]),
+        [run("env"), script("node", "sub/a.js")]
+    );
+    assert_eq!(
+        go(&["timeout", "5", "node", "a.js"]),
+        [run("timeout"), script("node", "a.js")]
+    );
+}
