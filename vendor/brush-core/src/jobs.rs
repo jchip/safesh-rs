@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures::FutureExt;
 
@@ -59,6 +59,96 @@ pub fn next_synthetic_pid() -> sys::process::ProcessId {
             .is_ok()
         {
             return current;
+        }
+    }
+}
+
+/// What it takes to end an in-process background job from any shell of this process: the shell
+/// that started it, a subshell, or a command substitution.
+pub struct InternalJob {
+    /// Synthetic PID identifying the job in `$!`, `wait`, and `kill`.
+    pid: sys::process::ProcessId,
+    /// Live native child PIDs spawned while running the job.
+    live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
+    /// Aborts the task running the job; set right after the task is spawned.
+    abort: OnceLock<tasks::AbortFn>,
+    /// Exit code recorded if the job was terminated via `kill`.
+    killed_exit_code: OnceLock<ExecutionExitCode>,
+}
+
+/// In-process jobs whose task hasn't ended. Synthetic PIDs are unique within this process.
+static INTERNAL_JOBS: Mutex<Vec<Arc<InternalJob>>> = Mutex::new(Vec::new());
+
+/// Keeps a job in [`INTERNAL_JOBS`]. The job's task owns it, so the entry goes away when the task
+/// ends, is aborted, or panics.
+pub(crate) struct InternalJobGuard(Arc<InternalJob>);
+
+impl Drop for InternalJobGuard {
+    fn drop(&mut self) {
+        INTERNAL_JOBS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|job| !Arc::ptr_eq(job, &self.0));
+    }
+}
+
+impl InternalJob {
+    /// Registers a new job under a synthetic PID of its own.
+    pub(crate) fn register() -> (Arc<Self>, InternalJobGuard) {
+        let job = Arc::new(Self {
+            pid: next_synthetic_pid(),
+            live_children: Arc::default(),
+            abort: OnceLock::new(),
+            killed_exit_code: OnceLock::new(),
+        });
+        INTERNAL_JOBS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&job));
+        let guard = InternalJobGuard(Arc::clone(&job));
+        (job, guard)
+    }
+
+    /// Finds a job that is still running and wasn't killed.
+    fn find_running(pid: sys::process::ProcessId) -> Option<Arc<Self>> {
+        INTERNAL_JOBS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|job| job.pid == pid && job.killed_exit_code.get().is_none())
+            .cloned()
+    }
+
+    pub(crate) const fn pid(&self) -> sys::process::ProcessId {
+        self.pid
+    }
+
+    pub(crate) fn live_children(&self) -> Arc<Mutex<Vec<sys::process::ProcessId>>> {
+        Arc::clone(&self.live_children)
+    }
+
+    /// Records how to abort the job's task.
+    pub(crate) fn set_abort<T>(&self, handle: &tasks::TaskHandle<T>) {
+        if let Some(abort) = handle.abort_fn() {
+            let _ = self.abort.set(abort);
+        }
+    }
+
+    /// Aborts the job and signals the live native children it spawned, never anything else.
+    fn kill(&self, exit_code: ExecutionExitCode, signal: traps::TrapSignal) {
+        // Held throughout, so no child leaves the list, and none is handed on for reaping by the
+        // aborted task, before it's signaled.
+        let children = self
+            .live_children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.killed_exit_code.set(exit_code);
+        // Before the signals: the job mustn't go on to its next command when a child ends.
+        if let Some(abort) = self.abort.get() {
+            abort();
+        }
+        for &pid in children.iter() {
+            let _ = sys::signal::kill_process(pid, signal);
         }
     }
 }
@@ -160,23 +250,17 @@ pub enum JobTask {
     AsyncPipeline {
         /// Watch channel populated with spawned stage PIDs/PGID once the pipeline starts or fails.
         info: tokio::sync::watch::Receiver<Option<JobProcessInfo>>,
-        /// Live native child PIDs spawned while running a builtin/function inside this task.
-        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
+        /// Ends this task via `kill` on its synthetic PID, if the last stage has no native PID.
+        job: Arc<InternalJob>,
         /// The task spawning and awaiting the pipeline's stages.
         handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
-        /// Exit code recorded if this task was terminated via `kill` on its synthetic PID.
-        killed_exit_code: Option<ExecutionExitCode>,
     },
     /// An internal asynchronous task (subshell, brace group, compound command, and-or list).
     Internal {
-        /// Synthetic PID identifying this in-process job in `$!`, `wait`, and `kill`.
-        synthetic_pid: sys::process::ProcessId,
-        /// Live native child PIDs spawned inside this internal task.
-        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
+        /// Holds the job's synthetic PID and ends the task via `kill`.
+        job: Arc<InternalJob>,
         /// The task running the job body.
         handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
-        /// Exit code recorded if this task was terminated via `kill`.
-        killed_exit_code: Option<ExecutionExitCode>,
     },
 }
 
@@ -206,7 +290,7 @@ impl JobTask {
         match self {
             Self::External(p) => p.pid(),
             Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.last_pid),
-            Self::Internal { synthetic_pid, .. } => Some(*synthetic_pid),
+            Self::Internal { job, .. } => Some(job.pid),
         }
     }
 
@@ -218,7 +302,7 @@ impl JobTask {
                 .borrow()
                 .as_ref()
                 .map_or_else(Vec::new, |i| i.pids.clone()),
-            Self::Internal { synthetic_pid, .. } => vec![*synthetic_pid],
+            Self::Internal { job, .. } => vec![job.pid],
         }
     }
 
@@ -229,7 +313,7 @@ impl JobTask {
             Self::AsyncPipeline { info, .. } => {
                 info.borrow().as_ref().is_some_and(|i| i.pids.contains(&pid))
             }
-            Self::Internal { synthetic_pid, .. } => *synthetic_pid == pid,
+            Self::Internal { job, .. } => job.pid == pid,
         }
     }
 
@@ -273,54 +357,12 @@ impl JobTask {
         }
     }
 
-    /// Aborts an in-process task and signals any still-live native child processes it spawned.
-    fn abort_internal(&mut self, exit_code: ExecutionExitCode, signal: traps::TrapSignal) -> bool {
+    /// Ends an in-process task and any still-live native child processes it spawned.
+    fn abort_internal(&self, exit_code: ExecutionExitCode, signal: traps::TrapSignal) {
         match self {
-            Self::External(_) => false,
-            Self::AsyncPipeline {
-                info,
-                live_children,
-                handle,
-                killed_exit_code,
-            } => {
-                if let Some(job_info) = info.borrow().as_ref() {
-                    for &pid in &job_info.live_pids {
-                        if !is_synthetic_pid_or_group(pid) {
-                            let _ = sys::signal::kill_process(pid, signal);
-                        }
-                    }
-                }
-                let tracked: Vec<sys::process::ProcessId> = live_children
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                for pid in tracked {
-                    if !is_synthetic_pid_or_group(pid) {
-                        let _ = sys::signal::kill_process(pid, signal);
-                    }
-                }
-                *killed_exit_code = Some(exit_code);
-                let _ = handle.abort();
-                true
-            }
-            Self::Internal {
-                live_children,
-                handle,
-                killed_exit_code,
-                ..
-            } => {
-                let tracked: Vec<sys::process::ProcessId> = live_children
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                for pid in tracked {
-                    if !is_synthetic_pid_or_group(pid) {
-                        let _ = sys::signal::kill_process(pid, signal);
-                    }
-                }
-                *killed_exit_code = Some(exit_code);
-                let _ = handle.abort();
-                true
+            Self::External(_) => {}
+            Self::AsyncPipeline { job, .. } | Self::Internal { job, .. } => {
+                job.kill(exit_code, signal);
             }
         }
     }
@@ -337,28 +379,15 @@ impl JobTask {
                     processes::ProcessWaitResult::Stopped => Ok(JobTaskWaitResult::Stopped),
                 }
             }
-            Self::AsyncPipeline {
-                handle,
-                killed_exit_code,
-                ..
-            }
-            | Self::Internal {
-                handle,
-                killed_exit_code,
-                ..
-            } => {
-                if let Some(code) = *killed_exit_code {
+            Self::AsyncPipeline { handle, job, .. } | Self::Internal { handle, job } => {
+                if let Some(&code) = job.killed_exit_code.get() {
                     return Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)));
                 }
-                match handle.await {
-                    Ok(res) => Ok(JobTaskWaitResult::Completed(res?)),
-                    Err(err) => {
-                        if let Some(code) = *killed_exit_code {
-                            Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)))
-                        } else {
-                            Err(err)
-                        }
-                    }
+                let result = handle.await;
+                // It may have been killed meanwhile, by another shell of this process.
+                match job.killed_exit_code.get() {
+                    Some(&code) => Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code))),
+                    None => Ok(JobTaskWaitResult::Completed(result??)),
                 }
             }
         }
@@ -371,17 +400,8 @@ impl JobTask {
     fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
         match self {
             Self::External(process) => process.poll(),
-            Self::AsyncPipeline {
-                handle,
-                killed_exit_code,
-                ..
-            }
-            | Self::Internal {
-                handle,
-                killed_exit_code,
-                ..
-            } => {
-                if let Some(code) = *killed_exit_code {
+            Self::AsyncPipeline { handle, job, .. } | Self::Internal { handle, job } => {
+                if let Some(&code) = job.killed_exit_code.get() {
                     return Some(Ok(ExecutionResult::from(code)));
                 }
                 let checkable_handle = handle;
@@ -540,7 +560,8 @@ impl JobManager {
         Ok(None)
     }
 
-    /// Checks or terminates an in-process background job identified by its synthetic PID.
+    /// Checks or terminates an in-process background job identified by its synthetic PID, whichever
+    /// shell of this process started it.
     /// Never calls OS `kill()` on the synthetic PID.
     pub fn kill_synthetic_pid(
         &mut self,
@@ -548,20 +569,22 @@ impl JobManager {
         signal_zero: bool,
         signal: traps::TrapSignal,
     ) -> Result<SyntheticKillOutcome, error::Error> {
-        let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) else {
+        if let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) {
+            if matches!(self.jobs[idx].state, JobState::Done) {
+                return Ok(SyntheticKillOutcome::NoSuchProcess);
+            }
+            if let Some(done_result) = self.jobs[idx].poll_done()? {
+                let job = self.jobs.remove(idx);
+                if let Ok(exec_res) = done_result {
+                    self.record_completed_job(&job, exec_res.exit_code);
+                }
+                return Ok(SyntheticKillOutcome::NoSuchProcess);
+            }
+        }
+
+        let Some(job) = InternalJob::find_running(pid) else {
             return Ok(SyntheticKillOutcome::NoSuchProcess);
         };
-
-        if matches!(self.jobs[idx].state, JobState::Done) {
-            return Ok(SyntheticKillOutcome::NoSuchProcess);
-        }
-        if let Some(done_result) = self.jobs[idx].poll_done()? {
-            let job = self.jobs.remove(idx);
-            if let Ok(exec_res) = done_result {
-                self.record_completed_job(&job, exec_res.exit_code);
-            }
-            return Ok(SyntheticKillOutcome::NoSuchProcess);
-        }
 
         if signal_zero {
             return Ok(SyntheticKillOutcome::Ok);
@@ -571,7 +594,7 @@ impl JobManager {
             return Ok(SyntheticKillOutcome::UnsupportedSignal(signal.to_string()));
         };
 
-        self.jobs[idx].abort_internal_tasks(exit_code, signal);
+        job.kill(exit_code, signal);
         Ok(SyntheticKillOutcome::Ok)
     }
 
@@ -919,11 +942,11 @@ impl Job {
 
     /// Aborts all in-process tasks belonging to this job and marks them with `exit_code`.
     fn abort_internal_tasks(
-        &mut self,
+        &self,
         exit_code: ExecutionExitCode,
         signal: traps::TrapSignal,
     ) {
-        for task in &mut self.tasks {
+        for task in &self.tasks {
             task.abort_internal(exit_code, signal);
         }
     }

@@ -316,8 +316,8 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
 
     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
     bg_shell.options_mut().interactive = false;
-    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    bg_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
+    let (job, job_guard) = jobs::InternalJob::register();
+    bg_shell.set_bg_job(std::sync::Arc::clone(&job));
 
     // Redirect stdin to null, per spec.
     if let Ok(null) = openfiles::null() {
@@ -327,7 +327,9 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
     let (info_tx, info_rx) = tokio::sync::watch::channel(None::<jobs::JobProcessInfo>);
     shell.set_last_background_pid(jobs::LastBackgroundPid::Pending(info_rx.clone()));
 
+    let synthetic_pid = job.pid();
     let join_handle = shell.task_spawner().spawn(async move {
+        let _job_guard = job_guard;
         if single_stage {
             bg_shell.set_pending_bg_info_tx(Some(info_tx.clone()));
         }
@@ -337,10 +339,9 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
                 Ok(results) => results,
                 Err(err) => {
                     let _ = bg_shell.take_pending_bg_info_tx();
-                    let spid = jobs::next_synthetic_pid();
                     let _ = info_tx.send(Some(jobs::JobProcessInfo {
-                        last_pid: Some(spid),
-                        pids: vec![spid],
+                        last_pid: Some(synthetic_pid),
+                        pids: vec![synthetic_pid],
                         done: true,
                         ..jobs::JobProcessInfo::default()
                     }));
@@ -417,9 +418,8 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
         // Publish spawned PIDs before waiting so `$!` and `wait <pid>` see them immediately.
         if !single_stage || early_tx.is_some() {
             if info.last_pid.is_none() {
-                let spid = jobs::next_synthetic_pid();
-                info.last_pid = Some(spid);
-                info.pids.push(spid);
+                info.last_pid = Some(synthetic_pid);
+                info.pids.push(synthetic_pid);
             }
             let _ = info_tx.send(Some(info));
         }
@@ -440,13 +440,13 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
 
         Ok(final_result)
     });
+    job.set_abort(&join_handle);
 
     shell.jobs_mut().add_as_current(jobs::Job::new(
         [jobs::JobTask::AsyncPipeline {
             info: info_rx,
-            live_children,
+            job,
             handle: join_handle,
-            killed_exit_code: None,
         }],
         ao_list.to_string(),
         jobs::JobState::Running,
@@ -465,31 +465,30 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
 
     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
     cloned_shell.options_mut().interactive = false;
-    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    cloned_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
+    let (job, job_guard) = jobs::InternalJob::register();
+    cloned_shell.set_bg_job(std::sync::Arc::clone(&job));
 
     // Redirect stdin to null, per spec.
     if let Ok(null) = openfiles::null() {
         cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
     }
 
-    let synthetic_pid = jobs::next_synthetic_pid();
-    shell.set_last_background_pid(jobs::LastBackgroundPid::Static(synthetic_pid));
+    shell.set_last_background_pid(jobs::LastBackgroundPid::Static(job.pid()));
 
     // The job runs in a shell of its own, so only its status leaves it.
     let join_handle = shell.task_spawner().spawn(async move {
+        let _job_guard = job_guard;
         let result = cloned_ao_list
             .execute(&mut cloned_shell, &cloned_params)
             .await;
         Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
     });
+    job.set_abort(&join_handle);
 
     shell.jobs_mut().add_as_current(jobs::Job::new(
         [jobs::JobTask::Internal {
-            synthetic_pid,
-            live_children,
+            job,
             handle: join_handle,
-            killed_exit_code: None,
         }],
         ao_list.to_string(),
         jobs::JobState::Running,
@@ -971,7 +970,9 @@ impl Execute for ast::CoprocessCommand {
             .set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
         let body = self.body.clone();
+        let (internal_job, job_guard) = jobs::InternalJob::register();
         let join_handle = shell.task_spawner().spawn(async move {
+            let _job_guard = job_guard;
             let pipeline_context = PipelineExecutionContext {
                 shell: commands::ShellForCommand::ParentShell(&mut child_shell),
                 process_group_id: None,
@@ -985,14 +986,11 @@ impl Execute for ast::CoprocessCommand {
             }
         });
 
-        let synthetic_pid = jobs::next_synthetic_pid();
-        let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        internal_job.set_abort(&join_handle);
         let job = shell.jobs_mut().add_as_current(jobs::Job::new(
             [jobs::JobTask::Internal {
-                synthetic_pid,
-                live_children,
+                job: internal_job,
                 handle: join_handle,
-                killed_exit_code: None,
             }],
             format!("coproc {name}"),
             jobs::JobState::Running,

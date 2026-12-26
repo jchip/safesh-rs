@@ -930,3 +930,77 @@ fn busy_kill_zero_loop_ends_when_the_job_ends() {
         assert_eq!(field(&r.stdout, "w"), want, "job={job} stderr={}", r.stderr);
     }
 }
+
+/// Runs `script` in `/bin/bash` and in safesh (within 5 s) and expects the same output and `want`.
+/// bash leaves a killed job's own `sleep` running, so it must not hold the output pipe.
+#[cfg(unix)]
+fn assert_like_bash(name: &str, script: &str, want: &str) {
+    let e = Env::new();
+    let bash = run_bash(&e, script);
+    let safe = hook_run_timed(&e, script, Duration::from_secs(5));
+    assert_eq!(bash.stdout, want, "{name}: bash stderr={}", bash.stderr);
+    assert_eq!(safe.stdout, want, "{name}: safesh stderr={}", safe.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn watchdog_subshell_ends_the_parents_internal_job() {
+    for (name, job) in [
+        ("function", "f() { while :; do sleep 0.1; done; }; f"),
+        ("subshell", "( sleep 9 >/dev/null 2>&1; echo after )"),
+        ("group", "{ sleep 9 >/dev/null 2>&1; echo after; }"),
+        ("and-or list", "true && sleep 9 >/dev/null 2>&1"),
+        ("loop", "while :; do sleep 0.1; done"),
+    ] {
+        let script = format!(
+            "{job} & p=$!; ( sleep 0.3; kill $p; echo \"k=$?\" ) & w=$!; wait $p; echo \"p=$?\"; wait $w; echo \"w=$?\"; wait $p; echo \"again=$?\""
+        );
+        let e = Env::new();
+        let bash = run_bash(&e, &script);
+        let safe = hook_run_timed(&e, &script, Duration::from_secs(5));
+        // `k=` and `p=` come from two shells at once, so their order is free.
+        let sorted = |s: &str| {
+            let mut lines: Vec<String> = s.lines().map(String::from).collect();
+            lines.sort();
+            lines
+        };
+        let want = ["again=143", "k=0", "p=143", "w=0"];
+        assert_eq!(sorted(&bash.stdout), want, "{name}");
+        assert_eq!(sorted(&safe.stdout), want, "{name}: {}", safe.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn internal_job_is_known_in_every_shell_of_the_run() {
+    assert_like_bash(
+        "command substitution",
+        "( sleep 9 >/dev/null 2>&1 ) & p=$!; x=$(kill -9 $p; echo $?); echo \"x=$x\"; wait $p; echo \"w=$?\"",
+        "x=0\nw=137\n",
+    );
+    assert_like_bash(
+        "pipeline stage",
+        "( sleep 9 >/dev/null 2>&1 ) & p=$!; echo $p | while read q; do kill $q; echo \"k=$?\"; done; wait $p; echo \"w=$?\"",
+        "k=0\nw=143\n",
+    );
+    assert_like_bash(
+        "check only",
+        "( sleep 0.5; exit 3 ) & p=$!; ( kill -0 $p ); echo \"live=$?\"; wait $p; echo \"w=$?\"; ( kill -0 $p 2>/dev/null ); echo \"ended=$?\"",
+        "live=0\nw=3\nended=1\n",
+    );
+    assert_like_bash(
+        "ended before the watchdog fires",
+        "( exit 4 ) & p=$!; ( sleep 0.3; kill $p 2>/dev/null; echo \"k=$?\" ) & w=$!; wait $w; wait $p; echo \"w=$?\"",
+        "k=1\nw=4\n",
+    );
+    assert_like_bash(
+        "job of a subshell, ended by its parent",
+        "( ( sleep 9 >/dev/null 2>&1 ) & echo $! > pid; wait $!; echo \"in=$?\" ) & w=$!; while [ ! -s pid ]; do sleep 0.05; done; kill $(cat pid); echo \"k=$?\" > k; wait $w; cat k",
+        "in=143\nk=0\n",
+    );
+    assert_like_bash(
+        "only the named job ends",
+        "( sleep 0.6; echo A; exit 5 ) & a=$!; ( sleep 9 >/dev/null 2>&1 ) & b=$!; ( kill $b ); wait $b; echo \"b=$?\"; wait $a; echo \"a=$?\"",
+        "b=143\nA\na=5\n",
+    );
+}

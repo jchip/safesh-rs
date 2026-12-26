@@ -10,6 +10,9 @@ use crate::error;
 /// A future that yields a task's output when it finishes.
 type TaskFuture<T> = Pin<Box<dyn Future<Output = Result<T, error::Error>> + Send + Sync>>;
 
+/// Aborts a task; calling it again, or after the task ended, does nothing.
+pub(crate) type AbortFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Tracks a task started on the shell's behalf. Awaiting it yields the task's
 /// output, or an error if the task couldn't run to completion (e.g., it
 /// panicked).
@@ -17,7 +20,7 @@ type TaskFuture<T> = Pin<Box<dyn Future<Output = Result<T, error::Error>> + Send
 /// Dropping the handle doesn't stop the task.
 pub struct TaskHandle<T> {
     future: TaskFuture<T>,
-    abort_fn: Option<Box<dyn FnOnce() + Send + Sync>>,
+    abort_fn: Option<AbortFn>,
 }
 
 impl<T> TaskHandle<T> {
@@ -35,25 +38,20 @@ impl<T> TaskHandle<T> {
         }
     }
 
-    /// Tracks a task with a cancellation callback invoked by [`Self::abort`].
+    /// Tracks a task with a cancellation callback, see [`Self::abort_fn`].
     pub fn from_future_with_abort(
         future: impl Future<Output = Result<T, error::Error>> + Send + Sync + 'static,
-        abort_fn: impl FnOnce() + Send + Sync + 'static,
+        abort_fn: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         Self {
             future: Box::pin(future),
-            abort_fn: Some(Box::new(abort_fn)),
+            abort_fn: Some(std::sync::Arc::new(abort_fn)),
         }
     }
 
-    /// Aborts the underlying task if a cancellation callback was provided.
-    pub fn abort(&mut self) -> bool {
-        if let Some(abort_fn) = self.abort_fn.take() {
-            abort_fn();
-            true
-        } else {
-            false
-        }
+    /// Returns the cancellation callback, if one was provided. It outlives this handle.
+    pub(crate) fn abort_fn(&self) -> Option<AbortFn> {
+        self.abort_fn.clone()
     }
 }
 

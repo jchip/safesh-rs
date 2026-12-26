@@ -119,10 +119,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     #[cfg_attr(feature = "serde", serde(skip))]
     pending_bg_info_tx: Option<tokio::sync::watch::Sender<Option<jobs::JobProcessInfo>>>,
 
-    /// Live native child PIDs spawned inside an in-process background job, inherited by its
-    /// subshells so `kill $!` can terminate them without killing children on normal runtime drop.
+    /// The in-process background job this shell runs in, inherited by its subshells so `kill $!`
+    /// can terminate their native children without killing children on normal runtime drop.
     #[cfg_attr(feature = "serde", serde(skip))]
-    bg_live_pids: Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>>,
+    bg_job: Option<Arc<jobs::InternalJob>>,
 
     /// Clone depth from the original ancestor shell.
     depth: usize,
@@ -197,7 +197,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
             last_background_pid: self.last_background_pid.clone(),
             pending_bg_info_tx: None,
-            bg_live_pids: self.bg_live_pids.clone(),
+            bg_job: self.bg_job.clone(),
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -673,26 +673,23 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     /// work without waiting for the body to finish.
     pub(crate) fn publish_no_background_pid(&mut self) {
         if let Some(tx) = self.pending_bg_info_tx.take() {
-            let spid = jobs::next_synthetic_pid();
+            let synthetic_pid = self.bg_job.as_ref().map(|job| job.pid());
             let _ = tx.send(Some(jobs::JobProcessInfo {
-                last_pid: Some(spid),
-                pids: vec![spid],
+                last_pid: synthetic_pid,
+                pids: synthetic_pid.into_iter().collect(),
                 ..jobs::JobProcessInfo::default()
             }));
         }
     }
 
-    pub(crate) fn set_bg_live_pids(
-        &mut self,
-        pids: Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>>,
-    ) {
-        self.bg_live_pids = pids;
+    pub(crate) fn set_bg_job(&mut self, job: Arc<jobs::InternalJob>) {
+        self.bg_job = Some(job);
     }
 
     pub(crate) fn bg_live_pids(
         &self,
     ) -> Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>> {
-        self.bg_live_pids.clone()
+        self.bg_job.as_ref().map(|job| job.live_children())
     }
 }
 
