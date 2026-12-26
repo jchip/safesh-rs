@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
 
@@ -19,6 +21,58 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 
 /// Maximum number of completed background PID exit statuses retained for repeated `wait <pid>`.
 const MAX_COMPLETED_PIDS: usize = 1024;
+
+/// Start of the synthetic PID range assigned to in-process background jobs (subshells, groups,
+/// builtins, functions).
+///
+/// Strictly above every OS's real PID limit (macOS/BSD `99_999`, Linux `PID_MAX_LIMIT = 4_194_304`,
+/// Windows `< 67_108_864` and multiples of 4) and strictly within positive signed `i32` so no OS
+/// process or process group can ever have this number and no C `pid_t` cast can wrap.
+pub const SYNTHETIC_PID_BASE: sys::process::ProcessId = 2_000_000_001;
+
+/// Upper bound of the synthetic PID range (odd, `<= i32::MAX - 2` so negation never overflows).
+pub const SYNTHETIC_PID_MAX: sys::process::ProcessId = i32::MAX - 2;
+
+static NEXT_SYNTHETIC_PID: AtomicI32 = AtomicI32::new(SYNTHETIC_PID_BASE);
+
+/// Returns whether `pid` is a positive synthetic PID for an in-process background job.
+pub const fn is_synthetic_pid(pid: sys::process::ProcessId) -> bool {
+    pid >= SYNTHETIC_PID_BASE
+}
+
+/// Returns whether `pid` is a synthetic PID or its negative process-group form (`-pid`).
+pub const fn is_synthetic_pid_or_group(pid: sys::process::ProcessId) -> bool {
+    pid >= SYNTHETIC_PID_BASE || pid <= -SYNTHETIC_PID_BASE
+}
+
+/// Allocates the next unique odd synthetic PID in `[SYNTHETIC_PID_BASE, SYNTHETIC_PID_MAX]`.
+pub fn next_synthetic_pid() -> sys::process::ProcessId {
+    loop {
+        let current = NEXT_SYNTHETIC_PID.load(Ordering::Relaxed);
+        let next = if current >= SYNTHETIC_PID_MAX {
+            SYNTHETIC_PID_BASE
+        } else {
+            current + 2
+        };
+        if NEXT_SYNTHETIC_PID
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return current;
+        }
+    }
+}
+
+/// Result of signaling an in-process background job by its synthetic PID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyntheticKillOutcome {
+    /// The job was running and was checked (`kill -0`) or terminated.
+    Ok,
+    /// No running job in this shell owns this synthetic PID.
+    NoSuchProcess,
+    /// The job is running, but the signal cannot be delivered to an in-process shell job.
+    UnsupportedSignal(String),
+}
 
 /// Process identifiers discovered once an asynchronous pipeline finishes spawning its stages.
 #[derive(Clone, Debug, Default)]
@@ -50,9 +104,11 @@ pub enum ResolveBackgroundPid {
 /// finishes expanding its arguments still resolve the same PID when they read `$!`.
 #[derive(Clone, Debug, Default)]
 pub enum LastBackgroundPid {
-    /// No background process ID (none started yet, or the last `&` job has no OS process).
+    /// No background process ID (none started yet).
     #[default]
     None,
+    /// Known immediately at job creation (e.g., synthetic PID for an in-process subshell or group).
+    Static(sys::process::ProcessId),
     /// Background task is setting up or has published its spawned process info.
     Pending(tokio::sync::watch::Receiver<Option<JobProcessInfo>>),
 }
@@ -66,6 +122,7 @@ impl LastBackgroundPid {
     pub async fn resolve(&self) -> ResolveBackgroundPid {
         match self {
             Self::None => ResolveBackgroundPid::Ready(None),
+            Self::Static(pid) => ResolveBackgroundPid::Ready(Some(*pid)),
             Self::Pending(rx) => {
                 let mut rx = rx.clone();
                 match tokio::time::timeout(Self::RESOLVE_TIMEOUT, rx.wait_for(Option::is_some))
@@ -103,11 +160,24 @@ pub enum JobTask {
     AsyncPipeline {
         /// Watch channel populated with spawned stage PIDs/PGID once the pipeline starts or fails.
         info: tokio::sync::watch::Receiver<Option<JobProcessInfo>>,
+        /// Live native child PIDs spawned while running a builtin/function inside this task.
+        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
         /// The task spawning and awaiting the pipeline's stages.
         handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
+        /// Exit code recorded if this task was terminated via `kill` on its synthetic PID.
+        killed_exit_code: Option<ExecutionExitCode>,
     },
-    /// An internal asynchronous task.
-    Internal(tasks::TaskHandle<Result<ExecutionResult, error::Error>>),
+    /// An internal asynchronous task (subshell, brace group, compound command, and-or list).
+    Internal {
+        /// Synthetic PID identifying this in-process job in `$!`, `wait`, and `kill`.
+        synthetic_pid: sys::process::ProcessId,
+        /// Live native child PIDs spawned inside this internal task.
+        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
+        /// The task running the job body.
+        handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
+        /// Exit code recorded if this task was terminated via `kill`.
+        killed_exit_code: Option<ExecutionExitCode>,
+    },
 }
 
 /// Represents the result of waiting on a job task.
@@ -123,23 +193,24 @@ impl JobTask {
     pub fn is_external(&self) -> bool {
         match self {
             Self::External(_) => true,
-            Self::AsyncPipeline { info, .. } => {
-                info.borrow().as_ref().is_some_and(|i| !i.pids.is_empty())
-            }
-            Self::Internal(_) => false,
+            Self::AsyncPipeline { info, .. } => info
+                .borrow()
+                .as_ref()
+                .is_some_and(|i| i.pids.iter().any(|&p| !is_synthetic_pid(p))),
+            Self::Internal { .. } => false,
         }
     }
 
-    /// Returns the last-stage process ID of this task if it is a native child process.
+    /// Returns the last-stage process ID of this task (native child PID or synthetic PID).
     pub fn pid(&self) -> Option<sys::process::ProcessId> {
         match self {
             Self::External(p) => p.pid(),
             Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.last_pid),
-            Self::Internal(_) => None,
+            Self::Internal { synthetic_pid, .. } => Some(*synthetic_pid),
         }
     }
 
-    /// Returns all known native child process IDs belonging to this task.
+    /// Returns all known process IDs (native or synthetic) belonging to this task.
     pub fn pids(&self) -> Vec<sys::process::ProcessId> {
         match self {
             Self::External(p) => p.pid().into_iter().collect(),
@@ -147,7 +218,7 @@ impl JobTask {
                 .borrow()
                 .as_ref()
                 .map_or_else(Vec::new, |i| i.pids.clone()),
-            Self::Internal(_) => Vec::new(),
+            Self::Internal { synthetic_pid, .. } => vec![*synthetic_pid],
         }
     }
 
@@ -158,7 +229,7 @@ impl JobTask {
             Self::AsyncPipeline { info, .. } => {
                 info.borrow().as_ref().is_some_and(|i| i.pids.contains(&pid))
             }
-            Self::Internal(_) => false,
+            Self::Internal { synthetic_pid, .. } => *synthetic_pid == pid,
         }
     }
 
@@ -171,7 +242,7 @@ impl JobTask {
                 .as_ref()
                 .filter(|i| !i.done)
                 .and_then(|i| i.live_pgid),
-            Self::Internal(_) => None,
+            Self::Internal { .. } => None,
         }
     }
 
@@ -184,7 +255,73 @@ impl JobTask {
                 .as_ref()
                 .filter(|i| !i.done)
                 .and_then(|i| i.live_pids.last().copied()),
-            Self::Internal(_) => None,
+            Self::Internal { .. } => None,
+        }
+    }
+
+    /// Returns whether this task is an in-process task with a synthetic PID that has not been
+    /// killed yet.
+    fn is_synthetic_task(&self) -> bool {
+        match self {
+            Self::External(_) => false,
+            Self::AsyncPipeline { info, .. } => info
+                .borrow()
+                .as_ref()
+                .and_then(|i| i.last_pid)
+                .is_some_and(is_synthetic_pid),
+            Self::Internal { .. } => true,
+        }
+    }
+
+    /// Aborts an in-process task and signals any still-live native child processes it spawned.
+    fn abort_internal(&mut self, exit_code: ExecutionExitCode, signal: traps::TrapSignal) -> bool {
+        match self {
+            Self::External(_) => false,
+            Self::AsyncPipeline {
+                info,
+                live_children,
+                handle,
+                killed_exit_code,
+            } => {
+                if let Some(job_info) = info.borrow().as_ref() {
+                    for &pid in &job_info.live_pids {
+                        if !is_synthetic_pid_or_group(pid) {
+                            let _ = sys::signal::kill_process(pid, signal);
+                        }
+                    }
+                }
+                let tracked: Vec<sys::process::ProcessId> = live_children
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                for pid in tracked {
+                    if !is_synthetic_pid_or_group(pid) {
+                        let _ = sys::signal::kill_process(pid, signal);
+                    }
+                }
+                *killed_exit_code = Some(exit_code);
+                let _ = handle.abort();
+                true
+            }
+            Self::Internal {
+                live_children,
+                handle,
+                killed_exit_code,
+                ..
+            } => {
+                let tracked: Vec<sys::process::ProcessId> = live_children
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                for pid in tracked {
+                    if !is_synthetic_pid_or_group(pid) {
+                        let _ = sys::signal::kill_process(pid, signal);
+                    }
+                }
+                *killed_exit_code = Some(exit_code);
+                let _ = handle.abort();
+                true
+            }
         }
     }
 
@@ -200,8 +337,29 @@ impl JobTask {
                     processes::ProcessWaitResult::Stopped => Ok(JobTaskWaitResult::Stopped),
                 }
             }
-            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
-                Ok(JobTaskWaitResult::Completed(handle.await??))
+            Self::AsyncPipeline {
+                handle,
+                killed_exit_code,
+                ..
+            }
+            | Self::Internal {
+                handle,
+                killed_exit_code,
+                ..
+            } => {
+                if let Some(code) = *killed_exit_code {
+                    return Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)));
+                }
+                match handle.await {
+                    Ok(res) => Ok(JobTaskWaitResult::Completed(res?)),
+                    Err(err) => {
+                        if let Some(code) = *killed_exit_code {
+                            Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)))
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
             }
         }
     }
@@ -213,7 +371,19 @@ impl JobTask {
     fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
         match self {
             Self::External(process) => process.poll(),
-            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
+            Self::AsyncPipeline {
+                handle,
+                killed_exit_code,
+                ..
+            }
+            | Self::Internal {
+                handle,
+                killed_exit_code,
+                ..
+            } => {
+                if let Some(code) = *killed_exit_code {
+                    return Some(Ok(ExecutionResult::from(code)));
+                }
                 let checkable_handle = handle;
                 checkable_handle.now_or_never().and_then(|r| r.ok())
             }
@@ -368,6 +538,41 @@ impl JobManager {
         }
 
         Ok(None)
+    }
+
+    /// Checks or terminates an in-process background job identified by its synthetic PID.
+    /// Never calls OS `kill()` on the synthetic PID.
+    pub fn kill_synthetic_pid(
+        &mut self,
+        pid: sys::process::ProcessId,
+        signal_zero: bool,
+        signal: traps::TrapSignal,
+    ) -> Result<SyntheticKillOutcome, error::Error> {
+        let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) else {
+            return Ok(SyntheticKillOutcome::NoSuchProcess);
+        };
+
+        if matches!(self.jobs[idx].state, JobState::Done) {
+            return Ok(SyntheticKillOutcome::NoSuchProcess);
+        }
+        if let Some(done_result) = self.jobs[idx].poll_done()? {
+            let job = self.jobs.remove(idx);
+            if let Ok(exec_res) = done_result {
+                self.record_completed_job(&job, exec_res.exit_code);
+            }
+            return Ok(SyntheticKillOutcome::NoSuchProcess);
+        }
+
+        if signal_zero {
+            return Ok(SyntheticKillOutcome::Ok);
+        }
+
+        let Some(exit_code) = internal_termination_exit_code(signal) else {
+            return Ok(SyntheticKillOutcome::UnsupportedSignal(signal.to_string()));
+        };
+
+        self.jobs[idx].abort_internal_tasks(exit_code, signal);
+        Ok(SyntheticKillOutcome::Ok)
     }
 
     /// Waits for all managed jobs to complete.
@@ -667,6 +872,10 @@ impl Job {
             sys::signal::check_process_group_signalable(pgid)
         } else if let Some(pid) = self.signalable_pid() {
             sys::signal::check_signalable(pid)
+        } else if !matches!(self.state, JobState::Done)
+            && self.tasks.iter().any(JobTask::is_synthetic_task)
+        {
+            Ok(())
         } else {
             Err(error::ErrorKind::FailedToSendSignal.into())
         }
@@ -681,6 +890,14 @@ impl Job {
     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
         if matches!(self.state, JobState::Done) || self.poll_done()?.is_some() {
             return Err(error::ErrorKind::FailedToSendSignal.into());
+        }
+
+        if self.tasks.iter().any(JobTask::is_synthetic_task) {
+            let Some(exit_code) = internal_termination_exit_code(signal) else {
+                return Err(error::ErrorKind::FailedToSendSignal.into());
+            };
+            self.abort_internal_tasks(exit_code, signal);
+            return Ok(());
         }
 
         if let Some(pgid) = self.signalable_pgid() {
@@ -698,6 +915,17 @@ impl Job {
         }
 
         Ok(())
+    }
+
+    /// Aborts all in-process tasks belonging to this job and marks them with `exit_code`.
+    fn abort_internal_tasks(
+        &mut self,
+        exit_code: ExecutionExitCode,
+        signal: traps::TrapSignal,
+    ) {
+        for task in &mut self.tasks {
+            task.abort_internal(exit_code, signal);
+        }
     }
 
     /// Returns a live process group ID safe to signal, or `None` if the job has already ended.
@@ -748,4 +976,34 @@ impl Job {
     fn own_process_group(&self) -> Option<sys::process::ProcessId> {
         self.tasks.iter().find_map(JobTask::pgid)
     }
+}
+
+/// Maps terminating signals to their standard `128 + signum` exit status for in-process jobs.
+/// Returns `None` for signals that cannot be delivered to an in-process shell task (e.g. SIGSTOP).
+#[cfg(unix)]
+fn internal_termination_exit_code(signal: traps::TrapSignal) -> Option<ExecutionExitCode> {
+    use nix::sys::signal::Signal;
+
+    let traps::TrapSignal::Signal(sig) = signal else {
+        return None;
+    };
+    match sig {
+        Signal::SIGHUP
+        | Signal::SIGINT
+        | Signal::SIGQUIT
+        | Signal::SIGABRT
+        | Signal::SIGKILL
+        | Signal::SIGPIPE
+        | Signal::SIGALRM
+        | Signal::SIGTERM => {
+            let num = u8::try_from(sig as i32).ok()?;
+            Some(ExecutionExitCode::from(128u8.saturating_add(num)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn internal_termination_exit_code(_signal: traps::TrapSignal) -> Option<ExecutionExitCode> {
+    None
 }

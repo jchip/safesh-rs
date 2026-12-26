@@ -357,9 +357,10 @@ wait
     ] {
         assert_ne!(val, self_pid, "{name} must never be safesh's own pid");
         assert_ne!(val, prev, "{name} must never leak a previous job's pid");
+        let pid = parse_pid(val, name);
         assert!(
-            val.is_empty(),
-            "{name} has no OS process in brush-core, expected empty, got {val:?}"
+            pid >= 2_000_000_001 && pid % 2 == 1,
+            "{name} should be a safe odd synthetic pid, got {pid}"
         );
     }
 }
@@ -502,7 +503,11 @@ kill $old 2>/dev/null || true
         let p = field(&r.stdout, "p");
         assert_ne!(p, self_pid, "case={name} leaked self pid");
         assert_ne!(p, old_pid, "case={name} leaked previous job pid");
-        assert!(p.is_empty(), "case={name} expected empty $!, got {p:?}");
+        let spid = parse_pid(p, name);
+        assert!(
+            spid >= 2_000_000_001 && spid % 2 == 1,
+            "case={name} expected safe odd synthetic pid, got {spid}"
+        );
     }
 
     // Denied by the gate: must exit 126 quickly without hanging or running the tool.
@@ -664,4 +669,198 @@ wait $p; echo "wait_p=$?"
         r.stdout
     );
     assert_eq!(field(&r.stdout, "wait_p"), "0");
+}
+
+#[cfg(unix)]
+fn run_bash(e: &Env, script: &str) -> Run {
+    let out = Command::new("/bin/bash")
+        .env("HOME", &e.home)
+        .env("TMPDIR", e.root.join("tmp"))
+        .current_dir(&e.proj)
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run /bin/bash");
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "compares with /bin/bash")]
+fn wait_pid_preserves_exit_code_for_subshell_group_builtin_and_matches_bash() {
+    let e = Env::new();
+    let script = r#"
+( exit 7 ) & p_sub=$!
+echo "sub_nonempty=${p_sub:+yes}"
+wait $p_sub; echo "sub_w1=$?"
+wait $p_sub; echo "sub_w2=$?"
+
+{ exit 5; } & p_grp=$!
+echo "grp_nonempty=${p_grp:+yes}"
+wait $p_grp; echo "grp_w1=$?"
+wait $p_grp; echo "grp_w2=$?"
+
+false & p_bi=$!
+echo "bi_nonempty=${p_bi:+yes}"
+wait $p_bi; echo "bi_w1=$?"
+wait $p_bi; echo "bi_w2=$?"
+
+f() { return 6; }
+f & p_fn=$!
+echo "fn_nonempty=${p_fn:+yes}"
+wait $p_fn; echo "fn_w1=$?"
+wait $p_fn; echo "fn_w2=$?"
+
+true && ( exit 9 ) & p_and=$!
+echo "and_nonempty=${p_and:+yes}"
+wait $p_and; echo "and_w1=$?"
+
+echo hi | false & p_pipe=$!
+echo "pipe_nonempty=${p_pipe:+yes}"
+wait $p_pipe; echo "pipe_w1=$?"
+
+( exit 3 ) & a=$!
+{ exit 4; } & b=$!
+false & c=$!
+[ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" != "$b" ] && [ "$b" != "$c" ] && [ "$a" != "$c" ] && echo "distinct=yes" || echo "distinct=no"
+wait $b; echo "multi_b=$?"
+wait $a; echo "multi_a=$?"
+wait $c; echo "multi_c=$?"
+wait $a; echo "multi_a2=$?"
+wait; echo "bare_after=$?"
+wait $a 2>/dev/null; echo "after_bare=$?"
+
+( exit 7 ) &
+{ exit 5; } &
+false &
+wait; echo "plain_wait_failed_jobs=$?"
+"#;
+    let bash = run_bash(&e, script);
+    let safe = hook_run(&e, script);
+    assert_eq!(bash.code, 0, "bash stderr={}", bash.stderr);
+    assert_eq!(safe.code, 0, "safesh stderr={}", safe.stderr);
+    assert_eq!(
+        safe.stdout, bash.stdout,
+        "safesh output diverged from /bin/bash\nsafesh:\n{}\nbash:\n{}",
+        safe.stdout, bash.stdout
+    );
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "uses POSIX signals and /bin/kill")]
+fn synthetic_pid_is_safe_and_kill_ends_internal_job_without_signaling_outside() {
+    let e = Env::new();
+    let script = r#"
+echo "self=$$"
+( sleep 10; echo "SUB_AFTER" ) &
+p_sub=$!
+echo "p_sub=$p_sub"
+kill -0 $p_sub 2>/dev/null; echo "sub_alive_before=$?"
+kill $p_sub 2>/dev/null; echo "sub_kill_rc=$?"
+wait $p_sub; echo "sub_wait1=$?"
+wait $p_sub; echo "sub_wait2=$?"
+kill -0 $p_sub 2>/dev/null; echo "sub_alive_after=$?"
+
+{ sleep 10; echo "GRP_AFTER"; } &
+p_grp=$!
+echo "p_grp=$p_grp"
+kill -9 $p_grp 2>/dev/null; echo "grp_kill_rc=$?"
+wait $p_grp; echo "grp_wait=$?"
+
+( sleep 10 ) &
+p_neg=$!
+echo "p_neg=$p_neg"
+sleep 10 &
+canary=$!
+kill -- -$p_neg 2>neg.err; echo "neg_kill_rc=$?"
+echo "neg_err=$(cat neg.err)"
+kill -TERM -$p_neg 2>neg2.err; echo "neg2_kill_rc=$?"
+kill -USR1 $p_neg 2>usr1.err; echo "usr1_kill_rc=$?"
+echo "usr1_err=$(cat usr1.err)"
+kill -0 $p_neg 2>/dev/null; echo "neg_still_alive=$?"
+kill -0 $canary 2>/dev/null; echo "canary_alive=$?"
+kill $canary 2>/dev/null
+kill %1 2>/dev/null; echo "spec_kill_rc=$?"
+wait $p_neg; echo "neg_wait=$?"
+wait $canary 2>/dev/null || true
+"#;
+    let start = Instant::now();
+    let r = hook_run_timed(&e, script, Duration::from_secs(5));
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "kill on internal job did not stop sleep promptly: {:?}",
+        start.elapsed()
+    );
+
+    let self_pid = parse_pid(field(&r.stdout, "self"), "self");
+    let p_sub = parse_pid(field(&r.stdout, "p_sub"), "p_sub");
+    let p_grp = parse_pid(field(&r.stdout, "p_grp"), "p_grp");
+    let p_neg = parse_pid(field(&r.stdout, "p_neg"), "p_neg");
+
+    // Synthetic PIDs must be strictly above real OS PID limits, odd, distinct, and != self.
+    for (name, pid) in [("p_sub", p_sub), ("p_grp", p_grp), ("p_neg", p_neg)] {
+        assert_ne!(pid, self_pid, "{name} must not equal self pid");
+        assert!(
+            pid >= 2_000_000_001 && pid <= i32::MAX as u32,
+            "{name} must be in safe synthetic range: {pid}"
+        );
+        assert_eq!(pid % 2, 1, "{name} must be odd: {pid}");
+    }
+    assert_ne!(p_sub, p_grp);
+    assert_ne!(p_grp, p_neg);
+    assert_ne!(p_sub, p_neg);
+
+    assert!(!r.stdout.contains("SUB_AFTER"), "killed subshell kept running");
+    assert!(!r.stdout.contains("GRP_AFTER"), "killed group kept running");
+
+    assert_eq!(field(&r.stdout, "sub_alive_before"), "0");
+    assert_eq!(field(&r.stdout, "sub_kill_rc"), "0");
+    let sub_w1: u8 = field(&r.stdout, "sub_wait1").parse().unwrap();
+    let sub_w2: u8 = field(&r.stdout, "sub_wait2").parse().unwrap();
+    assert!(sub_w1 > 128, "expected signal exit code, got {sub_w1}");
+    assert_eq!(sub_w1, sub_w2);
+    assert_ne!(field(&r.stdout, "sub_alive_after"), "0");
+
+    assert_eq!(field(&r.stdout, "grp_kill_rc"), "0");
+    assert_eq!(field(&r.stdout, "grp_wait"), "137");
+
+    assert_ne!(field(&r.stdout, "neg_kill_rc"), "0");
+    assert_ne!(field(&r.stdout, "neg2_kill_rc"), "0");
+    assert!(
+        field(&r.stdout, "neg_err").contains("cannot signal process group"),
+        "negative synthetic pid should print a clear error: {}",
+        field(&r.stdout, "neg_err")
+    );
+    assert_ne!(field(&r.stdout, "usr1_kill_rc"), "0");
+    assert!(
+        field(&r.stdout, "usr1_err").contains("cannot send"),
+        "unsupported signal should print a clear error: {}",
+        field(&r.stdout, "usr1_err")
+    );
+    assert_eq!(field(&r.stdout, "neg_still_alive"), "0");
+    assert_eq!(field(&r.stdout, "canary_alive"), "0");
+    assert_eq!(field(&r.stdout, "spec_kill_rc"), "0");
+    let neg_wait: u8 = field(&r.stdout, "neg_wait").parse().unwrap();
+    assert!(neg_wait > 128, "expected signal exit code, got {neg_wait}");
+
+    // Even if passed directly to /bin/kill (positive or negative), nothing outside safesh can be signaled.
+    let bin_kill_pos = Command::new("/bin/kill")
+        .arg("-0")
+        .arg(p_sub.to_string())
+        .output()
+        .expect("/bin/kill positive");
+    assert!(!bin_kill_pos.status.success());
+
+    let bin_kill_neg = Command::new("/bin/kill")
+        .arg("-0")
+        .arg("--")
+        .arg(format!("-{p_sub}"))
+        .output()
+        .expect("/bin/kill negative");
+    assert!(!bin_kill_neg.status.success());
 }

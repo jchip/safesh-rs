@@ -5,6 +5,7 @@
 //! A denial prints the gate's message and stops the whole run with status 126.
 
 mod args;
+mod builtin_kill;
 mod builtin_timeout;
 mod builtin_wait;
 mod shebang;
@@ -435,6 +436,10 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
         .shell_name(args.shell_name.clone())
         .shell_args(args.positional.clone())
         .default_builtins(BuiltinSet::BashMode)
+        .builtin(
+            "kill",
+            brush_core::builtins::Registration::of::<builtin_kill::KillCommand>(),
+        )
         .builtin(
             "timeout",
             brush_core::builtins::Registration::of::<builtin_timeout::TimeoutCommand>(),

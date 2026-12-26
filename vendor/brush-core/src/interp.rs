@@ -306,7 +306,6 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
         || (ao_list.first.seq.len() == 1
             && !matches!(ao_list.first.seq[0], ast::Command::Simple(_)))
     {
-        shell.set_last_background_pid(jobs::LastBackgroundPid::None);
         return spawn_async_ao_list_in_task(ao_list, shell, params);
     }
 
@@ -317,6 +316,8 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
 
     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
     bg_shell.options_mut().interactive = false;
+    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    bg_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
 
     // Redirect stdin to null, per spec.
     if let Ok(null) = openfiles::null() {
@@ -336,7 +337,10 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
                 Ok(results) => results,
                 Err(err) => {
                     let _ = bg_shell.take_pending_bg_info_tx();
+                    let spid = jobs::next_synthetic_pid();
                     let _ = info_tx.send(Some(jobs::JobProcessInfo {
+                        last_pid: Some(spid),
+                        pids: vec![spid],
                         done: true,
                         ..jobs::JobProcessInfo::default()
                     }));
@@ -412,6 +416,11 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
 
         // Publish spawned PIDs before waiting so `$!` and `wait <pid>` see them immediately.
         if !single_stage || early_tx.is_some() {
+            if info.last_pid.is_none() {
+                let spid = jobs::next_synthetic_pid();
+                info.last_pid = Some(spid);
+                info.pids.push(spid);
+            }
             let _ = info_tx.send(Some(info));
         }
 
@@ -435,7 +444,9 @@ fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
     shell.jobs_mut().add_as_current(jobs::Job::new(
         [jobs::JobTask::AsyncPipeline {
             info: info_rx,
+            live_children,
             handle: join_handle,
+            killed_exit_code: None,
         }],
         ao_list.to_string(),
         jobs::JobState::Running,
@@ -454,11 +465,16 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
 
     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
     cloned_shell.options_mut().interactive = false;
+    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    cloned_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
 
     // Redirect stdin to null, per spec.
     if let Ok(null) = openfiles::null() {
         cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
     }
+
+    let synthetic_pid = jobs::next_synthetic_pid();
+    shell.set_last_background_pid(jobs::LastBackgroundPid::Static(synthetic_pid));
 
     // The job runs in a shell of its own, so only its status leaves it.
     let join_handle = shell.task_spawner().spawn(async move {
@@ -469,7 +485,12 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     });
 
     shell.jobs_mut().add_as_current(jobs::Job::new(
-        [jobs::JobTask::Internal(join_handle)],
+        [jobs::JobTask::Internal {
+            synthetic_pid,
+            live_children,
+            handle: join_handle,
+            killed_exit_code: None,
+        }],
         ao_list.to_string(),
         jobs::JobState::Running,
     ))
@@ -964,8 +985,15 @@ impl Execute for ast::CoprocessCommand {
             }
         });
 
+        let synthetic_pid = jobs::next_synthetic_pid();
+        let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let job = shell.jobs_mut().add_as_current(jobs::Job::new(
-            [jobs::JobTask::Internal(join_handle)],
+            [jobs::JobTask::Internal {
+                synthetic_pid,
+                live_children,
+                handle: join_handle,
+                killed_exit_code: None,
+            }],
             format!("coproc {name}"),
             jobs::JobState::Running,
         ));

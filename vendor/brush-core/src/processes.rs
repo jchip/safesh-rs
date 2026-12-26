@@ -1,6 +1,9 @@
 //! Process management
 
-use std::{path::PathBuf, sync::PoisonError};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use futures::FutureExt;
 
@@ -21,6 +24,18 @@ pub struct ChildProcess {
     pid: Option<sys::process::ProcessId>,
     /// If available, the process group ID of the child.
     pgid: Option<sys::process::ProcessId>,
+    /// Optional tracker owned by an enclosing in-process background job so `kill` on the job's
+    /// synthetic PID can signal live external children without killing them on normal runtime exit.
+    live_pid_tracker: Option<Arc<Mutex<Vec<sys::process::ProcessId>>>>,
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        if let (Some(pid), Some(tracker)) = (self.pid, self.live_pid_tracker.take()) {
+            let mut pids = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+            pids.retain(|&p| p != pid);
+        }
+    }
 }
 
 impl ChildProcess {
@@ -37,6 +52,20 @@ impl ChildProcess {
             exec_future: std::sync::Mutex::new(Box::pin(future)),
             pid: None,
             pgid: None,
+            live_pid_tracker: None,
+        }
+    }
+
+    /// Registers this child's native OS PID with `tracker` until the `ChildProcess` is dropped.
+    pub(crate) fn track_live_pid(&mut self, tracker: Arc<Mutex<Vec<sys::process::ProcessId>>>) {
+        if let Some(pid) = self.pid
+            && !crate::jobs::is_synthetic_pid_or_group(pid)
+        {
+            {
+                let mut pids = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                pids.push(pid);
+            }
+            self.live_pid_tracker = Some(tracker);
         }
     }
 
@@ -114,9 +143,9 @@ impl ChildProcess {
 
     /// Waits for the child process to exit directly, without listening for interactive
     /// job-control stop signals. Used for background jobs so the child is reaped promptly.
-    pub(crate) async fn wait_to_completion(self) -> Result<ExecutionResult, error::Error> {
+    pub(crate) async fn wait_to_completion(mut self) -> Result<ExecutionResult, error::Error> {
         self.exec_future
-            .into_inner()
+            .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .await
             .map_err(Into::into)

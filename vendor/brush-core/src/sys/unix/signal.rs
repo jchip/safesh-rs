@@ -5,6 +5,9 @@ use crate::{error, sys, traps};
 pub(crate) use nix::sys::signal::Signal;
 
 pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGCONT)
         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
     Ok(())
@@ -15,6 +18,9 @@ pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error
 /// # Arguments
 /// * `pgid` - The process group's ID.
 pub(crate) fn continue_process_group(pgid: sys::process::ProcessId) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pgid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::SIGCONT)
         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
     Ok(())
@@ -29,6 +35,9 @@ pub fn kill_process(
     pid: sys::process::ProcessId,
     signal: traps::TrapSignal,
 ) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), real_signal(signal)?)
         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
 
@@ -44,6 +53,9 @@ pub(crate) fn kill_process_group(
     pgid: sys::process::ProcessId,
     signal: traps::TrapSignal,
 ) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pgid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), real_signal(signal)?)
         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
 
@@ -77,6 +89,9 @@ fn real_signal(signal: traps::TrapSignal) -> Result<Signal, error::Error> {
 /// # Arguments
 /// * `pid` - The process ID to signal-zero check.
 pub fn check_signalable(pid: sys::process::ProcessId) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).map_err(signal_error)?;
     Ok(())
 }
@@ -88,6 +103,9 @@ pub fn check_signalable(pid: sys::process::ProcessId) -> Result<(), error::Error
 pub(crate) fn check_process_group_signalable(
     pgid: sys::process::ProcessId,
 ) -> Result<(), error::Error> {
+    if crate::jobs::is_synthetic_pid_or_group(pgid) {
+        return Err(error::ErrorKind::NoSuchProcess.into());
+    }
     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).map_err(signal_error)?;
     Ok(())
 }

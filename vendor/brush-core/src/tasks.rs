@@ -17,6 +17,7 @@ type TaskFuture<T> = Pin<Box<dyn Future<Output = Result<T, error::Error>> + Send
 /// Dropping the handle doesn't stop the task.
 pub struct TaskHandle<T> {
     future: TaskFuture<T>,
+    abort_fn: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl<T> TaskHandle<T> {
@@ -30,6 +31,28 @@ impl<T> TaskHandle<T> {
     ) -> Self {
         Self {
             future: Box::pin(future),
+            abort_fn: None,
+        }
+    }
+
+    /// Tracks a task with a cancellation callback invoked by [`Self::abort`].
+    pub fn from_future_with_abort(
+        future: impl Future<Output = Result<T, error::Error>> + Send + Sync + 'static,
+        abort_fn: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            future: Box::pin(future),
+            abort_fn: Some(Box::new(abort_fn)),
+        }
+    }
+
+    /// Aborts the underlying task if a cancellation callback was provided.
+    pub fn abort(&mut self) -> bool {
+        if let Some(abort_fn) = self.abort_fn.take() {
+            abort_fn();
+            true
+        } else {
+            false
         }
     }
 }

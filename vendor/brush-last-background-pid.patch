@@ -1,5 +1,6 @@
 # Applies on top of brush-host-path.patch. Runs async pipelines in a background task that
-# hands over the last stage's real OS PID to $!, reaps children promptly, and remembers wait <pid> status.
+# hands over the last stage's real OS PID (or a safe synthetic PID for in-process jobs) to $!,
+# reaps children promptly, remembers wait <pid> status, and safely aborts internal jobs on kill.
 diff --git a/brush-core/Cargo.toml b/brush-core/Cargo.toml
 index 8dbf32f..9d38ed8 100644
 --- a/brush-core/Cargo.toml
@@ -22,7 +23,7 @@ index 8dbf32f..9d38ed8 100644
  
  [target.'cfg(windows)'.dependencies]
 diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
-index 4dfed9d..d24c94f 100644
+index 4dfed9d..aa76c4b 100644
 --- a/brush-core/src/commands.rs
 +++ b/brush-core/src/commands.rs
 @@ -536,6 +536,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
@@ -41,6 +42,20 @@ index 4dfed9d..d24c94f 100644
          let last_arg = Self::take_last_arg(&self.args);
  
          let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
+@@ -737,7 +739,12 @@ pub(crate) fn execute_external_command(
+     );
+ 
+     match context.shell.process_launcher().spawn(request) {
+-        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
++        Ok(mut child) => {
++            if let Some(tracker) = context.shell.bg_live_pids() {
++                child.track_live_pid(tracker);
++            }
++            Ok(ExecutionSpawnResult::StartedProcess(child))
++        }
+         Err(spawn_err) => {
+             if context.shell.options().interactive {
+                 sys::terminal::move_self_to_foreground()?;
 diff --git a/brush-core/src/expansion.rs b/brush-core/src/expansion.rs
 index 0679489..196cf26 100644
 --- a/brush-core/src/expansion.rs
@@ -98,7 +113,7 @@ index 0679489..196cf26 100644
                  Expansion::from(String::new())
              }
 diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
-index ef3b56f..6c6b463 100644
+index ef3b56f..cafea50 100644
 --- a/brush-core/src/interp.rs
 +++ b/brush-core/src/interp.rs
 @@ -251,14 +251,17 @@ impl Execute for ast::CompoundList {
@@ -123,7 +138,7 @@ index ef3b56f..6c6b463 100644
              } else {
                  result = ao_list.execute(shell, params).await?;
  
-@@ -293,6 +296,152 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
+@@ -293,6 +296,163 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
      })
  }
  
@@ -137,7 +152,6 @@ index ef3b56f..6c6b463 100644
 +        || (ao_list.first.seq.len() == 1
 +            && !matches!(ao_list.first.seq[0], ast::Command::Simple(_)))
 +    {
-+        shell.set_last_background_pid(jobs::LastBackgroundPid::None);
 +        return spawn_async_ao_list_in_task(ao_list, shell, params);
 +    }
 +
@@ -148,6 +162,8 @@ index ef3b56f..6c6b463 100644
 +
 +    // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
 +    bg_shell.options_mut().interactive = false;
++    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++    bg_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
 +
 +    // Redirect stdin to null, per spec.
 +    if let Ok(null) = openfiles::null() {
@@ -167,7 +183,10 @@ index ef3b56f..6c6b463 100644
 +                Ok(results) => results,
 +                Err(err) => {
 +                    let _ = bg_shell.take_pending_bg_info_tx();
++                    let spid = jobs::next_synthetic_pid();
 +                    let _ = info_tx.send(Some(jobs::JobProcessInfo {
++                        last_pid: Some(spid),
++                        pids: vec![spid],
 +                        done: true,
 +                        ..jobs::JobProcessInfo::default()
 +                    }));
@@ -243,6 +262,11 @@ index ef3b56f..6c6b463 100644
 +
 +        // Publish spawned PIDs before waiting so `$!` and `wait <pid>` see them immediately.
 +        if !single_stage || early_tx.is_some() {
++            if info.last_pid.is_none() {
++                let spid = jobs::next_synthetic_pid();
++                info.last_pid = Some(spid);
++                info.pids.push(spid);
++            }
 +            let _ = info_tx.send(Some(info));
 +        }
 +
@@ -266,7 +290,9 @@ index ef3b56f..6c6b463 100644
 +    shell.jobs_mut().add_as_current(jobs::Job::new(
 +        [jobs::JobTask::AsyncPipeline {
 +            info: info_rx,
++            live_children,
 +            handle: join_handle,
++            killed_exit_code: None,
 +        }],
 +        ao_list.to_string(),
 +        jobs::JobState::Running,
@@ -276,7 +302,56 @@ index ef3b56f..6c6b463 100644
  fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
      ao_list: &ast::AndOrList,
      shell: &'a mut Shell<SE>,
-@@ -1768,7 +1917,7 @@ pub(crate) async fn setup_redirect(
+@@ -305,12 +465,17 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
+ 
+     // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
+     cloned_shell.options_mut().interactive = false;
++    let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++    cloned_shell.set_bg_live_pids(Some(std::sync::Arc::clone(&live_children)));
+ 
+     // Redirect stdin to null, per spec.
+     if let Ok(null) = openfiles::null() {
+         cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
+     }
+ 
++    let synthetic_pid = jobs::next_synthetic_pid();
++    shell.set_last_background_pid(jobs::LastBackgroundPid::Static(synthetic_pid));
++
+     // The job runs in a shell of its own, so only its status leaves it.
+     let join_handle = shell.task_spawner().spawn(async move {
+         let result = cloned_ao_list
+@@ -320,7 +485,12 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
+     });
+ 
+     shell.jobs_mut().add_as_current(jobs::Job::new(
+-        [jobs::JobTask::Internal(join_handle)],
++        [jobs::JobTask::Internal {
++            synthetic_pid,
++            live_children,
++            handle: join_handle,
++            killed_exit_code: None,
++        }],
+         ao_list.to_string(),
+         jobs::JobState::Running,
+     ))
+@@ -815,8 +985,15 @@ impl Execute for ast::CoprocessCommand {
+             }
+         });
+ 
++        let synthetic_pid = jobs::next_synthetic_pid();
++        let live_children = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+         let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+-            [jobs::JobTask::Internal(join_handle)],
++            [jobs::JobTask::Internal {
++                synthetic_pid,
++                live_children,
++                handle: join_handle,
++                killed_exit_code: None,
++            }],
+             format!("coproc {name}"),
+             jobs::JobState::Running,
+         ));
+@@ -1768,7 +1945,7 @@ pub(crate) async fn setup_redirect(
              }
  
              let expanded_file_path = expanded_fields.remove(0);
@@ -285,7 +360,7 @@ index ef3b56f..6c6b463 100644
          }
  
          ast::IoRedirect::File(specified_fd_num, kind, target) => {
-@@ -1835,16 +1984,25 @@ pub(crate) async fn setup_redirect(
+@@ -1835,16 +2012,25 @@ pub(crate) async fn setup_redirect(
  
                      let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
  
@@ -320,7 +395,7 @@ index ef3b56f..6c6b463 100644
                          .map_err(|err| {
                              error::ErrorKind::RedirectionFailure(
                                  expanded_file_path.to_string_lossy().to_string(),
-@@ -1918,7 +2076,8 @@ pub(crate) async fn setup_redirect(
+@@ -1918,7 +2104,8 @@ pub(crate) async fn setup_redirect(
                          // given by `expanded`.
                          setup_redirect_output_and_error_to(
                              shell, params, &expanded, false, /* append? */
@@ -330,7 +405,7 @@ index ef3b56f..6c6b463 100644
                      } else {
                          return Err(error::ErrorKind::InvalidRedirection.into());
                      }
-@@ -1997,7 +2156,7 @@ pub(crate) async fn setup_redirect(
+@@ -1997,7 +2184,7 @@ pub(crate) async fn setup_redirect(
  /// * `params` - The execution parameters to modify.
  /// * `file_path` - The path to the file to redirect output and error to.
  /// * `append` - Whether to append. If `false`, the file will be truncated.
@@ -339,7 +414,7 @@ index ef3b56f..6c6b463 100644
      shell: &Shell<impl extensions::ShellExtensions>,
      params: &mut ExecutionParameters,
      file_path: &str,
-@@ -2012,9 +2171,17 @@ fn setup_redirect_output_and_error_to(
+@@ -2012,9 +2199,17 @@ fn setup_redirect_output_and_error_to(
          .truncate(!append)
          .append(append);
  
@@ -361,10 +436,15 @@ index ef3b56f..6c6b463 100644
              error::ErrorKind::RedirectionFailure(
                  abs_file_path.to_string_lossy().to_string(),
 diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
-index 72cfe80..a3dbdf5 100644
+index 72cfe80..d86aecf 100644
 --- a/brush-core/src/jobs.rs
 +++ b/brush-core/src/jobs.rs
-@@ -6,6 +6,7 @@ use std::fmt::Display;
+@@ -3,9 +3,12 @@
+ use std::borrow::Cow;
+ use std::collections::VecDeque;
+ use std::fmt::Display;
++use std::sync::atomic::{AtomicI32, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
  
  use futures::FutureExt;
  
@@ -372,12 +452,64 @@ index 72cfe80..a3dbdf5 100644
  use crate::ExecutionResult;
  use crate::error;
  use crate::processes;
-@@ -16,17 +17,95 @@ use crate::traps;
+@@ -16,19 +19,165 @@ use crate::traps;
  
  pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
  
 +/// Maximum number of completed background PID exit statuses retained for repeated `wait <pid>`.
 +const MAX_COMPLETED_PIDS: usize = 1024;
++
++/// Start of the synthetic PID range assigned to in-process background jobs (subshells, groups,
++/// builtins, functions).
++///
++/// Strictly above every OS's real PID limit (macOS/BSD `99_999`, Linux `PID_MAX_LIMIT = 4_194_304`,
++/// Windows `< 67_108_864` and multiples of 4) and strictly within positive signed `i32` so no OS
++/// process or process group can ever have this number and no C `pid_t` cast can wrap.
++pub const SYNTHETIC_PID_BASE: sys::process::ProcessId = 2_000_000_001;
++
++/// Upper bound of the synthetic PID range (odd, `<= i32::MAX - 2` so negation never overflows).
++pub const SYNTHETIC_PID_MAX: sys::process::ProcessId = i32::MAX - 2;
++
++static NEXT_SYNTHETIC_PID: AtomicI32 = AtomicI32::new(SYNTHETIC_PID_BASE);
++
++/// Returns whether `pid` is a positive synthetic PID for an in-process background job.
++pub const fn is_synthetic_pid(pid: sys::process::ProcessId) -> bool {
++    pid >= SYNTHETIC_PID_BASE
++}
++
++/// Returns whether `pid` is a synthetic PID or its negative process-group form (`-pid`).
++pub const fn is_synthetic_pid_or_group(pid: sys::process::ProcessId) -> bool {
++    pid >= SYNTHETIC_PID_BASE || pid <= -SYNTHETIC_PID_BASE
++}
++
++/// Allocates the next unique odd synthetic PID in `[SYNTHETIC_PID_BASE, SYNTHETIC_PID_MAX]`.
++pub fn next_synthetic_pid() -> sys::process::ProcessId {
++    loop {
++        let current = NEXT_SYNTHETIC_PID.load(Ordering::Relaxed);
++        let next = if current >= SYNTHETIC_PID_MAX {
++            SYNTHETIC_PID_BASE
++        } else {
++            current + 2
++        };
++        if NEXT_SYNTHETIC_PID
++            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
++            .is_ok()
++        {
++            return current;
++        }
++    }
++}
++
++/// Result of signaling an in-process background job by its synthetic PID.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub enum SyntheticKillOutcome {
++    /// The job was running and was checked (`kill -0`) or terminated.
++    Ok,
++    /// No running job in this shell owns this synthetic PID.
++    NoSuchProcess,
++    /// The job is running, but the signal cannot be delivered to an in-process shell job.
++    UnsupportedSignal(String),
++}
 +
 +/// Process identifiers discovered once an asynchronous pipeline finishes spawning its stages.
 +#[derive(Clone, Debug, Default)]
@@ -409,9 +541,11 @@ index 72cfe80..a3dbdf5 100644
 +/// finishes expanding its arguments still resolve the same PID when they read `$!`.
 +#[derive(Clone, Debug, Default)]
 +pub enum LastBackgroundPid {
-+    /// No background process ID (none started yet, or the last `&` job has no OS process).
++    /// No background process ID (none started yet).
 +    #[default]
 +    None,
++    /// Known immediately at job creation (e.g., synthetic PID for an in-process subshell or group).
++    Static(sys::process::ProcessId),
 +    /// Background task is setting up or has published its spawned process info.
 +    Pending(tokio::sync::watch::Receiver<Option<JobProcessInfo>>),
 +}
@@ -425,6 +559,7 @@ index 72cfe80..a3dbdf5 100644
 +    pub async fn resolve(&self) -> ResolveBackgroundPid {
 +        match self {
 +            Self::None => ResolveBackgroundPid::Ready(None),
++            Self::Static(pid) => ResolveBackgroundPid::Ready(Some(*pid)),
 +            Self::Pending(rx) => {
 +                let mut rx = rx.clone();
 +                match tokio::time::timeout(Self::RESOLVE_TIMEOUT, rx.wait_for(Option::is_some))
@@ -458,17 +593,34 @@ index 72cfe80..a3dbdf5 100644
  pub enum JobTask {
      /// An external process.
      External(processes::ChildProcess),
+-    /// An internal asynchronous task.
+-    Internal(tasks::TaskHandle<Result<ExecutionResult, error::Error>>),
 +    /// An asynchronous pipeline running in a background task that publishes its PIDs once spawned.
 +    AsyncPipeline {
 +        /// Watch channel populated with spawned stage PIDs/PGID once the pipeline starts or fails.
 +        info: tokio::sync::watch::Receiver<Option<JobProcessInfo>>,
++        /// Live native child PIDs spawned while running a builtin/function inside this task.
++        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
 +        /// The task spawning and awaiting the pipeline's stages.
 +        handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
++        /// Exit code recorded if this task was terminated via `kill` on its synthetic PID.
++        killed_exit_code: Option<ExecutionExitCode>,
 +    },
-     /// An internal asynchronous task.
-     Internal(tasks::TaskHandle<Result<ExecutionResult, error::Error>>),
++    /// An internal asynchronous task (subshell, brace group, compound command, and-or list).
++    Internal {
++        /// Synthetic PID identifying this in-process job in `$!`, `wait`, and `kill`.
++        synthetic_pid: sys::process::ProcessId,
++        /// Live native child PIDs spawned inside this internal task.
++        live_children: Arc<Mutex<Vec<sys::process::ProcessId>>>,
++        /// The task running the job body.
++        handle: tasks::TaskHandle<Result<ExecutionResult, error::Error>>,
++        /// Exit code recorded if this task was terminated via `kill`.
++        killed_exit_code: Option<ExecutionExitCode>,
++    },
  }
-@@ -40,9 +119,73 @@ pub enum JobTaskWaitResult {
+ 
+ /// Represents the result of waiting on a job task.
+@@ -40,9 +189,140 @@ pub enum JobTaskWaitResult {
  }
  
  impl JobTask {
@@ -479,23 +631,24 @@ index 72cfe80..a3dbdf5 100644
 +    pub fn is_external(&self) -> bool {
 +        match self {
 +            Self::External(_) => true,
-+            Self::AsyncPipeline { info, .. } => {
-+                info.borrow().as_ref().is_some_and(|i| !i.pids.is_empty())
-+            }
-+            Self::Internal(_) => false,
++            Self::AsyncPipeline { info, .. } => info
++                .borrow()
++                .as_ref()
++                .is_some_and(|i| i.pids.iter().any(|&p| !is_synthetic_pid(p))),
++            Self::Internal { .. } => false,
 +        }
 +    }
 +
-+    /// Returns the last-stage process ID of this task if it is a native child process.
++    /// Returns the last-stage process ID of this task (native child PID or synthetic PID).
 +    pub fn pid(&self) -> Option<sys::process::ProcessId> {
 +        match self {
 +            Self::External(p) => p.pid(),
 +            Self::AsyncPipeline { info, .. } => info.borrow().as_ref().and_then(|i| i.last_pid),
-+            Self::Internal(_) => None,
++            Self::Internal { synthetic_pid, .. } => Some(*synthetic_pid),
 +        }
 +    }
 +
-+    /// Returns all known native child process IDs belonging to this task.
++    /// Returns all known process IDs (native or synthetic) belonging to this task.
 +    pub fn pids(&self) -> Vec<sys::process::ProcessId> {
 +        match self {
 +            Self::External(p) => p.pid().into_iter().collect(),
@@ -503,7 +656,7 @@ index 72cfe80..a3dbdf5 100644
 +                .borrow()
 +                .as_ref()
 +                .map_or_else(Vec::new, |i| i.pids.clone()),
-+            Self::Internal(_) => Vec::new(),
++            Self::Internal { synthetic_pid, .. } => vec![*synthetic_pid],
 +        }
 +    }
 +
@@ -514,7 +667,7 @@ index 72cfe80..a3dbdf5 100644
 +            Self::AsyncPipeline { info, .. } => {
 +                info.borrow().as_ref().is_some_and(|i| i.pids.contains(&pid))
 +            }
-+            Self::Internal(_) => false,
++            Self::Internal { synthetic_pid, .. } => *synthetic_pid == pid,
 +        }
 +    }
 +
@@ -527,7 +680,7 @@ index 72cfe80..a3dbdf5 100644
 +                .as_ref()
 +                .filter(|i| !i.done)
 +                .and_then(|i| i.live_pgid),
-+            Self::Internal(_) => None,
++            Self::Internal { .. } => None,
 +        }
 +    }
 +
@@ -540,32 +693,131 @@ index 72cfe80..a3dbdf5 100644
 +                .as_ref()
 +                .filter(|i| !i.done)
 +                .and_then(|i| i.live_pids.last().copied()),
-+            Self::Internal(_) => None,
++            Self::Internal { .. } => None,
++        }
++    }
++
++    /// Returns whether this task is an in-process task with a synthetic PID that has not been
++    /// killed yet.
++    fn is_synthetic_task(&self) -> bool {
++        match self {
++            Self::External(_) => false,
++            Self::AsyncPipeline { info, .. } => info
++                .borrow()
++                .as_ref()
++                .and_then(|i| i.last_pid)
++                .is_some_and(is_synthetic_pid),
++            Self::Internal { .. } => true,
++        }
++    }
++
++    /// Aborts an in-process task and signals any still-live native child processes it spawned.
++    fn abort_internal(&mut self, exit_code: ExecutionExitCode, signal: traps::TrapSignal) -> bool {
++        match self {
++            Self::External(_) => false,
++            Self::AsyncPipeline {
++                info,
++                live_children,
++                handle,
++                killed_exit_code,
++            } => {
++                if let Some(job_info) = info.borrow().as_ref() {
++                    for &pid in &job_info.live_pids {
++                        if !is_synthetic_pid_or_group(pid) {
++                            let _ = sys::signal::kill_process(pid, signal);
++                        }
++                    }
++                }
++                let tracked: Vec<sys::process::ProcessId> = live_children
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .clone();
++                for pid in tracked {
++                    if !is_synthetic_pid_or_group(pid) {
++                        let _ = sys::signal::kill_process(pid, signal);
++                    }
++                }
++                *killed_exit_code = Some(exit_code);
++                let _ = handle.abort();
++                true
++            }
++            Self::Internal {
++                live_children,
++                handle,
++                killed_exit_code,
++                ..
++            } => {
++                let tracked: Vec<sys::process::ProcessId> = live_children
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .clone();
++                for pid in tracked {
++                    if !is_synthetic_pid_or_group(pid) {
++                        let _ = sys::signal::kill_process(pid, signal);
++                    }
++                }
++                *killed_exit_code = Some(exit_code);
++                let _ = handle.abort();
++                true
++            }
 +        }
      }
  
      /// Waits for the task to complete. Returns the result of the wait.
-@@ -57,7 +200,9 @@ impl JobTask {
+@@ -57,7 +337,30 @@ impl JobTask {
                      processes::ProcessWaitResult::Stopped => Ok(JobTaskWaitResult::Stopped),
                  }
              }
 -            Self::Internal(handle) => Ok(JobTaskWaitResult::Completed(handle.await??)),
-+            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
-+                Ok(JobTaskWaitResult::Completed(handle.await??))
++            Self::AsyncPipeline {
++                handle,
++                killed_exit_code,
++                ..
++            }
++            | Self::Internal {
++                handle,
++                killed_exit_code,
++                ..
++            } => {
++                if let Some(code) = *killed_exit_code {
++                    return Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)));
++                }
++                match handle.await {
++                    Ok(res) => Ok(JobTaskWaitResult::Completed(res?)),
++                    Err(err) => {
++                        if let Some(code) = *killed_exit_code {
++                            Ok(JobTaskWaitResult::Completed(ExecutionResult::from(code)))
++                        } else {
++                            Err(err)
++                        }
++                    }
++                }
 +            }
          }
      }
  
-@@ -68,7 +213,7 @@ impl JobTask {
+@@ -68,7 +371,19 @@ impl JobTask {
      fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
          match self {
              Self::External(process) => process.poll(),
 -            Self::Internal(handle) => {
-+            Self::AsyncPipeline { handle, .. } | Self::Internal(handle) => {
++            Self::AsyncPipeline {
++                handle,
++                killed_exit_code,
++                ..
++            }
++            | Self::Internal {
++                handle,
++                killed_exit_code,
++                ..
++            } => {
++                if let Some(code) = *killed_exit_code {
++                    return Some(Ok(ExecutionResult::from(code)));
++                }
                  let checkable_handle = handle;
                  checkable_handle.now_or_never().and_then(|r| r.ok())
              }
-@@ -159,6 +304,72 @@ impl JobManager {
+@@ -159,6 +474,107 @@ impl JobManager {
          }
      }
  
@@ -635,10 +887,45 @@ index 72cfe80..a3dbdf5 100644
 +        Ok(None)
 +    }
 +
++    /// Checks or terminates an in-process background job identified by its synthetic PID.
++    /// Never calls OS `kill()` on the synthetic PID.
++    pub fn kill_synthetic_pid(
++        &mut self,
++        pid: sys::process::ProcessId,
++        signal_zero: bool,
++        signal: traps::TrapSignal,
++    ) -> Result<SyntheticKillOutcome, error::Error> {
++        let Some(idx) = self.jobs.iter().position(|j| j.matches_pid(pid)) else {
++            return Ok(SyntheticKillOutcome::NoSuchProcess);
++        };
++
++        if matches!(self.jobs[idx].state, JobState::Done) {
++            return Ok(SyntheticKillOutcome::NoSuchProcess);
++        }
++        if let Some(done_result) = self.jobs[idx].poll_done()? {
++            let job = self.jobs.remove(idx);
++            if let Ok(exec_res) = done_result {
++                self.record_completed_job(&job, exec_res.exit_code);
++            }
++            return Ok(SyntheticKillOutcome::NoSuchProcess);
++        }
++
++        if signal_zero {
++            return Ok(SyntheticKillOutcome::Ok);
++        }
++
++        let Some(exit_code) = internal_termination_exit_code(signal) else {
++            return Ok(SyntheticKillOutcome::UnsupportedSignal(signal.to_string()));
++        };
++
++        self.jobs[idx].abort_internal_tasks(exit_code, signal);
++        Ok(SyntheticKillOutcome::Ok)
++    }
++
      /// Waits for all managed jobs to complete.
      pub async fn wait_all(&mut self) -> Result<Vec<Job>, error::Error> {
          for job in &mut self.jobs {
-@@ -167,6 +378,7 @@ impl JobManager {
+@@ -167,6 +583,7 @@ impl JobManager {
              let _ = job.wait().await?;
          }
  
@@ -646,7 +933,7 @@ index 72cfe80..a3dbdf5 100644
          Ok(self.sweep_completed_jobs())
      }
  
-@@ -178,6 +390,9 @@ impl JobManager {
+@@ -178,6 +595,9 @@ impl JobManager {
          while i != self.jobs.len() {
              if let Some(result) = self.jobs[i].poll_done()? {
                  let job = self.jobs.remove(i);
@@ -656,7 +943,7 @@ index 72cfe80..a3dbdf5 100644
                  results.push((job, result));
              } else if matches!(self.jobs[i].state, JobState::Done) {
                  // TODO(jobs): This is a workaround to remove jobs that are done but for which we
-@@ -191,6 +406,16 @@ impl JobManager {
+@@ -191,6 +611,16 @@ impl JobManager {
          Ok(results)
      }
  
@@ -673,7 +960,7 @@ index 72cfe80..a3dbdf5 100644
      fn sweep_completed_jobs(&mut self) -> Vec<Job> {
          let mut completed_jobs = vec![];
  
-@@ -257,6 +482,9 @@ pub struct Job {
+@@ -257,6 +687,9 @@ pub struct Job {
      /// The tasks that make up the job.
      tasks: VecDeque<JobTask>,
  
@@ -683,7 +970,7 @@ index 72cfe80..a3dbdf5 100644
      /// The annotation of the job (e.g., current, previous).
      annotation: JobAnnotation,
  
-@@ -295,6 +523,7 @@ impl Job {
+@@ -295,6 +728,7 @@ impl Job {
          Self {
              id: 0,
              tasks: tasks.into_iter().collect(),
@@ -691,7 +978,7 @@ index 72cfe80..a3dbdf5 100644
              annotation: JobAnnotation::None,
              command_line,
              state,
-@@ -346,7 +575,9 @@ impl Job {
+@@ -346,7 +780,9 @@ impl Job {
              let task = &mut self.tasks[0];
              match task.poll() {
                  Some(r) => {
@@ -702,7 +989,7 @@ index 72cfe80..a3dbdf5 100644
                      result = Some(r);
                  }
                  None => {
-@@ -366,11 +597,13 @@ impl Job {
+@@ -366,11 +802,13 @@ impl Job {
      pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
          let mut result = ExecutionResult::success();
  
@@ -718,7 +1005,7 @@ index 72cfe80..a3dbdf5 100644
                  }
                  JobTaskWaitResult::Stopped => {
                      self.state = JobState::Stopped;
-@@ -419,9 +652,9 @@ impl Job {
+@@ -419,9 +857,9 @@ impl Job {
  
      /// Continues the job's stopped processes: all of its process group, if it has one.
      fn continue_processes(&self) -> Result<(), error::Error> {
@@ -730,7 +1017,7 @@ index 72cfe80..a3dbdf5 100644
              sys::signal::continue_process(pid)
          } else {
              Err(error::ErrorKind::FailedToSendSignal.into())
-@@ -430,9 +663,9 @@ impl Job {
+@@ -430,10 +868,14 @@ impl Job {
  
      /// Checks whether the job can be signaled.
      pub fn check_signalable(&self) -> Result<(), error::Error> {
@@ -740,15 +1027,28 @@ index 72cfe80..a3dbdf5 100644
 -        } else if let Some(pid) = self.representative_pid() {
 +        } else if let Some(pid) = self.signalable_pid() {
              sys::signal::check_signalable(pid)
++        } else if !matches!(self.state, JobState::Done)
++            && self.tasks.iter().any(JobTask::is_synthetic_task)
++        {
++            Ok(())
          } else {
              Err(error::ErrorKind::FailedToSendSignal.into())
-@@ -446,9 +679,13 @@ impl Job {
+         }
+@@ -446,9 +888,21 @@ impl Job {
      ///
      /// * `signal` - The signal to send to the job.
      pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
 -        if let Some(pgid) = self.own_process_group() {
 +        if matches!(self.state, JobState::Done) || self.poll_done()?.is_some() {
 +            return Err(error::ErrorKind::FailedToSendSignal.into());
++        }
++
++        if self.tasks.iter().any(JobTask::is_synthetic_task) {
++            let Some(exit_code) = internal_termination_exit_code(signal) else {
++                return Err(error::ErrorKind::FailedToSendSignal.into());
++            };
++            self.abort_internal_tasks(exit_code, signal);
++            return Ok(());
 +        }
 +
 +        if let Some(pgid) = self.signalable_pgid() {
@@ -758,10 +1058,21 @@ index 72cfe80..a3dbdf5 100644
              sys::signal::kill_process(pid, signal)?;
          } else {
              return Err(error::ErrorKind::FailedToSendSignal.into());
-@@ -463,19 +700,40 @@ impl Job {
+@@ -463,19 +917,51 @@ impl Job {
          Ok(())
      }
  
++    /// Aborts all in-process tasks belonging to this job and marks them with `exit_code`.
++    fn abort_internal_tasks(
++        &mut self,
++        exit_code: ExecutionExitCode,
++        signal: traps::TrapSignal,
++    ) {
++        for task in &mut self.tasks {
++            task.abort_internal(exit_code, signal);
++        }
++    }
++
 +    /// Returns a live process group ID safe to signal, or `None` if the job has already ended.
 +    fn signalable_pgid(&self) -> Option<sys::process::ProcessId> {
 +        if matches!(self.state, JobState::Done) {
@@ -810,7 +1121,7 @@ index 72cfe80..a3dbdf5 100644
      }
  
      /// Tries to retrieve the process group ID (PGID) of the job: that of its own process group,
-@@ -488,9 +746,6 @@ impl Job {
+@@ -488,9 +974,36 @@ impl Job {
      /// Returns the job's own process group, if it has one: under job control, its processes
      /// run in a group of their own, which needn't be led by the first of them.
      fn own_process_group(&self) -> Option<sys::process::ProcessId> {
@@ -821,19 +1132,100 @@ index 72cfe80..a3dbdf5 100644
 +        self.tasks.iter().find_map(JobTask::pgid)
      }
  }
++
++/// Maps terminating signals to their standard `128 + signum` exit status for in-process jobs.
++/// Returns `None` for signals that cannot be delivered to an in-process shell task (e.g. SIGSTOP).
++#[cfg(unix)]
++fn internal_termination_exit_code(signal: traps::TrapSignal) -> Option<ExecutionExitCode> {
++    use nix::sys::signal::Signal;
++
++    let traps::TrapSignal::Signal(sig) = signal else {
++        return None;
++    };
++    match sig {
++        Signal::SIGHUP
++        | Signal::SIGINT
++        | Signal::SIGQUIT
++        | Signal::SIGABRT
++        | Signal::SIGKILL
++        | Signal::SIGPIPE
++        | Signal::SIGALRM
++        | Signal::SIGTERM => {
++            let num = u8::try_from(sig as i32).ok()?;
++            Some(ExecutionExitCode::from(128u8.saturating_add(num)))
++        }
++        _ => None,
++    }
++}
++
++#[cfg(not(unix))]
++fn internal_termination_exit_code(_signal: traps::TrapSignal) -> Option<ExecutionExitCode> {
++    None
++}
 diff --git a/brush-core/src/processes.rs b/brush-core/src/processes.rs
-index 334c3a4..291e92c 100644
+index 334c3a4..4ec4a7c 100644
 --- a/brush-core/src/processes.rs
 +++ b/brush-core/src/processes.rs
-@@ -112,6 +112,16 @@ impl ChildProcess {
+@@ -1,6 +1,9 @@
+ //! Process management
+ 
+-use std::{path::PathBuf, sync::PoisonError};
++use std::{
++    path::PathBuf,
++    sync::{Arc, Mutex, PoisonError},
++};
+ 
+ use futures::FutureExt;
+ 
+@@ -21,6 +24,18 @@ pub struct ChildProcess {
+     pid: Option<sys::process::ProcessId>,
+     /// If available, the process group ID of the child.
+     pgid: Option<sys::process::ProcessId>,
++    /// Optional tracker owned by an enclosing in-process background job so `kill` on the job's
++    /// synthetic PID can signal live external children without killing them on normal runtime exit.
++    live_pid_tracker: Option<Arc<Mutex<Vec<sys::process::ProcessId>>>>,
++}
++
++impl Drop for ChildProcess {
++    fn drop(&mut self) {
++        if let (Some(pid), Some(tracker)) = (self.pid, self.live_pid_tracker.take()) {
++            let mut pids = tracker.lock().unwrap_or_else(PoisonError::into_inner);
++            pids.retain(|&p| p != pid);
++        }
++    }
+ }
+ 
+ impl ChildProcess {
+@@ -37,6 +52,20 @@ impl ChildProcess {
+             exec_future: std::sync::Mutex::new(Box::pin(future)),
+             pid: None,
+             pgid: None,
++            live_pid_tracker: None,
++        }
++    }
++
++    /// Registers this child's native OS PID with `tracker` until the `ChildProcess` is dropped.
++    pub(crate) fn track_live_pid(&mut self, tracker: Arc<Mutex<Vec<sys::process::ProcessId>>>) {
++        if let Some(pid) = self.pid
++            && !crate::jobs::is_synthetic_pid_or_group(pid)
++        {
++            {
++                let mut pids = tracker.lock().unwrap_or_else(PoisonError::into_inner);
++                pids.push(pid);
++            }
++            self.live_pid_tracker = Some(tracker);
+         }
+     }
+ 
+@@ -112,6 +141,16 @@ impl ChildProcess {
          }
      }
  
 +    /// Waits for the child process to exit directly, without listening for interactive
 +    /// job-control stop signals. Used for background jobs so the child is reaped promptly.
-+    pub(crate) async fn wait_to_completion(self) -> Result<ExecutionResult, error::Error> {
++    pub(crate) async fn wait_to_completion(mut self) -> Result<ExecutionResult, error::Error> {
 +        self.exec_future
-+            .into_inner()
++            .get_mut()
 +            .unwrap_or_else(PoisonError::into_inner)
 +            .await
 +            .map_err(Into::into)
@@ -843,10 +1235,10 @@ index 334c3a4..291e92c 100644
      fn poll_for_stop(&self) -> Result<bool, error::Error> {
          match self.pid {
 diff --git a/brush-core/src/shell.rs b/brush-core/src/shell.rs
-index 80f7514..76e7055 100644
+index 80f7514..7957867 100644
 --- a/brush-core/src/shell.rs
 +++ b/brush-core/src/shell.rs
-@@ -110,6 +110,15 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
+@@ -110,6 +110,20 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
      /// The status of each of the commands in the last pipeline.
      last_pipeline_statuses: Vec<u8>,
  
@@ -859,19 +1251,25 @@ index 80f7514..76e7055 100644
 +    #[cfg_attr(feature = "serde", serde(skip))]
 +    pending_bg_info_tx: Option<tokio::sync::watch::Sender<Option<jobs::JobProcessInfo>>>,
 +
++    /// Live native child PIDs spawned inside an in-process background job, inherited by its
++    /// subshells so `kill $!` can terminate them without killing children on normal runtime drop.
++    #[cfg_attr(feature = "serde", serde(skip))]
++    bg_live_pids: Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>>,
++
      /// Clone depth from the original ancestor shell.
      depth: usize,
  
-@@ -181,6 +190,8 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
+@@ -181,6 +195,9 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
              last_exit_status: self.last_exit_status,
              last_exit_status_change_count: self.last_exit_status_change_count,
              last_pipeline_statuses: self.last_pipeline_statuses.clone(),
 +            last_background_pid: self.last_background_pid.clone(),
 +            pending_bg_info_tx: None,
++            bg_live_pids: self.bg_live_pids.clone(),
              name: self.name.clone(),
              args: self.args.clone(),
              version: self.version.clone(),
-@@ -600,6 +611,16 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
+@@ -600,6 +617,16 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
          self.last_exit_status_change_count += 1;
      }
  
@@ -888,7 +1286,7 @@ index 80f7514..76e7055 100644
      /// Returns the key bindings helper for the shell.
      pub fn key_bindings(&self) -> Option<&KeyBindingsHelper> {
          self.key_bindings.as_ref()
-@@ -627,6 +648,29 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
+@@ -627,6 +654,48 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
      }
  }
  
@@ -907,11 +1305,30 @@ index 80f7514..76e7055 100644
 +    }
 +
 +    /// Publishes immediately that this single-stage background shell is running a builtin or
-+    /// function with no native OS child PID, so `$!` does not wait for the body to finish.
++    /// function with no native OS child PID, assigning a synthetic PID so `$!` and `wait $!`
++    /// work without waiting for the body to finish.
 +    pub(crate) fn publish_no_background_pid(&mut self) {
 +        if let Some(tx) = self.pending_bg_info_tx.take() {
-+            let _ = tx.send(Some(jobs::JobProcessInfo::default()));
++            let spid = jobs::next_synthetic_pid();
++            let _ = tx.send(Some(jobs::JobProcessInfo {
++                last_pid: Some(spid),
++                pids: vec![spid],
++                ..jobs::JobProcessInfo::default()
++            }));
 +        }
++    }
++
++    pub(crate) fn set_bg_live_pids(
++        &mut self,
++        pids: Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>>,
++    ) {
++        self.bg_live_pids = pids;
++    }
++
++    pub(crate) fn bg_live_pids(
++        &self,
++    ) -> Option<Arc<std::sync::Mutex<Vec<crate::sys::process::ProcessId>>>> {
++        self.bg_live_pids.clone()
 +    }
 +}
 +
@@ -919,15 +1336,16 @@ index 80f7514..76e7055 100644
  fn default_error_formatter<EF: extensions::ErrorFormatter>() -> EF {
      EF::default()
 diff --git a/brush-core/src/shell/builder.rs b/brush-core/src/shell/builder.rs
-index 6b3bcdc..9d0d20d 100644
+index 6b3bcdc..7527465 100644
 --- a/brush-core/src/shell/builder.rs
 +++ b/brush-core/src/shell/builder.rs
-@@ -265,6 +265,8 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
+@@ -265,6 +265,9 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
              last_exit_status: 0,
              last_exit_status_change_count: 0,
              last_pipeline_statuses: vec![0],
 +            last_background_pid: crate::jobs::LastBackgroundPid::None,
 +            pending_bg_info_tx: None,
++            bg_live_pids: None,
              depth: 0,
              command_number: 1,
              name: None,
@@ -994,3 +1412,125 @@ index fb5ee5c..e5544f9 100644
      /// Returns the key bindings helper for the shell.
      fn key_bindings(&self) -> Option<&KeyBindingsHelper>;
  
+diff --git a/brush-core/src/sys/tokio_tasks.rs b/brush-core/src/sys/tokio_tasks.rs
+index 42b852b..f561ae8 100644
+--- a/brush-core/src/sys/tokio_tasks.rs
++++ b/brush-core/src/sys/tokio_tasks.rs
+@@ -14,7 +14,11 @@ where
+     F: Future + Send + 'static,
+     F::Output: Send + 'static,
+ {
+-    TaskHandle::from_future(tokio::spawn(future).map(|r| r.map_err(join_error)))
++    let handle = tokio::spawn(future);
++    let abort_handle = handle.abort_handle();
++    TaskHandle::from_future_with_abort(handle.map(|r| r.map_err(join_error)), move || {
++        abort_handle.abort();
++    })
+ }
+ 
+ /// Starts running a future that may block the thread it runs on (e.g., with
+diff --git a/brush-core/src/sys/unix/signal.rs b/brush-core/src/sys/unix/signal.rs
+index 7986df4..7f5ef94 100644
+--- a/brush-core/src/sys/unix/signal.rs
++++ b/brush-core/src/sys/unix/signal.rs
+@@ -5,6 +5,9 @@ use crate::{error, sys, traps};
+ pub(crate) use nix::sys::signal::Signal;
+ 
+ pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGCONT)
+         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
+     Ok(())
+@@ -15,6 +18,9 @@ pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error
+ /// # Arguments
+ /// * `pgid` - The process group's ID.
+ pub(crate) fn continue_process_group(pgid: sys::process::ProcessId) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pgid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::SIGCONT)
+         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
+     Ok(())
+@@ -29,6 +35,9 @@ pub fn kill_process(
+     pid: sys::process::ProcessId,
+     signal: traps::TrapSignal,
+ ) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), real_signal(signal)?)
+         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
+ 
+@@ -44,6 +53,9 @@ pub(crate) fn kill_process_group(
+     pgid: sys::process::ProcessId,
+     signal: traps::TrapSignal,
+ ) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pgid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), real_signal(signal)?)
+         .map_err(|_errno| error::ErrorKind::FailedToSendSignal)?;
+ 
+@@ -77,6 +89,9 @@ fn real_signal(signal: traps::TrapSignal) -> Result<Signal, error::Error> {
+ /// # Arguments
+ /// * `pid` - The process ID to signal-zero check.
+ pub fn check_signalable(pid: sys::process::ProcessId) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).map_err(signal_error)?;
+     Ok(())
+ }
+@@ -88,6 +103,9 @@ pub fn check_signalable(pid: sys::process::ProcessId) -> Result<(), error::Error
+ pub(crate) fn check_process_group_signalable(
+     pgid: sys::process::ProcessId,
+ ) -> Result<(), error::Error> {
++    if crate::jobs::is_synthetic_pid_or_group(pgid) {
++        return Err(error::ErrorKind::NoSuchProcess.into());
++    }
+     nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).map_err(signal_error)?;
+     Ok(())
+ }
+diff --git a/brush-core/src/tasks.rs b/brush-core/src/tasks.rs
+index 0033dfc..3899270 100644
+--- a/brush-core/src/tasks.rs
++++ b/brush-core/src/tasks.rs
+@@ -17,6 +17,7 @@ type TaskFuture<T> = Pin<Box<dyn Future<Output = Result<T, error::Error>> + Send
+ /// Dropping the handle doesn't stop the task.
+ pub struct TaskHandle<T> {
+     future: TaskFuture<T>,
++    abort_fn: Option<Box<dyn FnOnce() + Send + Sync>>,
+ }
+ 
+ impl<T> TaskHandle<T> {
+@@ -30,6 +31,28 @@ impl<T> TaskHandle<T> {
+     ) -> Self {
+         Self {
+             future: Box::pin(future),
++            abort_fn: None,
++        }
++    }
++
++    /// Tracks a task with a cancellation callback invoked by [`Self::abort`].
++    pub fn from_future_with_abort(
++        future: impl Future<Output = Result<T, error::Error>> + Send + Sync + 'static,
++        abort_fn: impl FnOnce() + Send + Sync + 'static,
++    ) -> Self {
++        Self {
++            future: Box::pin(future),
++            abort_fn: Some(Box::new(abort_fn)),
++        }
++    }
++
++    /// Aborts the underlying task if a cancellation callback was provided.
++    pub fn abort(&mut self) -> bool {
++        if let Some(abort_fn) = self.abort_fn.take() {
++            abort_fn();
++            true
++        } else {
++            false
+         }
+     }
+ }
