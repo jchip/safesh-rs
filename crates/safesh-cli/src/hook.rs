@@ -194,7 +194,7 @@ pub fn decide(
     }
     let blocked = block(&ctx, &ev, &id, input);
     if let (Some(budget), Some(ask)) = (budget, blocked.ask)
-        && let Some(choice) = ask_user(&ctx, &ask, budget)
+        && let Some(choice) = ask_user(&ctx, &ask, ev.destructive, budget)
     {
         return Ok(answered(agent, &ctx, &ev, &id, input, &ask, choice));
     }
@@ -226,7 +226,7 @@ struct Ask {
     request: Request,
 }
 
-fn ask_user(ctx: &Context, ask: &Ask, budget: Duration) -> Option<Choice> {
+fn ask_user(ctx: &Context, ask: &Ask, destructive: bool, budget: Duration) -> Option<Choice> {
     let env = approval::Env::from_process(&ctx.host.state_dir);
     let prompt = approval::Prompt {
         id: ask.pending_id.clone(),
@@ -234,6 +234,7 @@ fn ask_user(ctx: &Context, ask: &Ask, budget: Duration) -> Option<Choice> {
         request: ask.request.clone(),
         tmux: approval::tmux_location(&env),
         session: ctx.session_id.clone(),
+        destructive,
     };
     let timing = approval::Timing {
         show: ctx.approval.timeout,
@@ -365,21 +366,21 @@ impl Blocked {
     }
 }
 
-fn is_dangerous_delete(d: &Decision) -> bool {
-    matches!(
-        d,
-        Decision::Deny {
-            reason: Reason::DangerousDelete,
-            ..
-        }
-    )
+/// Why a delete was refused, when `d` is that.
+fn delete_reason(d: &Decision) -> Option<&'static str> {
+    match d {
+        Decision::Deny { reason, .. } => match reason {
+            Reason::DangerousDelete => Some(messages::DANGEROUS_DELETE),
+            Reason::DeleteOutside => Some(messages::DELETE_OUTSIDE),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn hard_reason(p: &Problem) -> &str {
     match p {
-        Problem::Path { decision, .. } if is_dangerous_delete(decision) => {
-            messages::DANGEROUS_DELETE
-        }
+        Problem::Path { decision, .. } => delete_reason(decision).unwrap_or("on a deny list"),
         Problem::Run {
             decision:
                 Decision::Deny {
@@ -387,8 +388,7 @@ fn hard_reason(p: &Problem) -> &str {
                     ..
                 },
             ..
-        }
-        | Problem::Path { .. } => "on a deny list",
+        } => "on a deny list",
         Problem::Run { .. } => "not found or on a deny list",
         Problem::Rule { .. } => "denied by a rule",
         Problem::Ask(r) => r.as_str(),
@@ -399,7 +399,7 @@ fn hard_reason(p: &Problem) -> &str {
 fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked {
     if let Some((what, p)) = ev.problems.iter().find(|(_, p)| p.is_hard()) {
         let what = match p {
-            Problem::Path { path, decision, .. } if is_dangerous_delete(decision) => {
+            Problem::Path { path, decision, .. } if delete_reason(decision).is_some() => {
                 format!("{what} {}", path.display())
             }
             _ => what.clone(),

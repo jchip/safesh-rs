@@ -11,6 +11,7 @@ use std::time::Instant;
 use safesh_exec::{Access, ExecRequest, Gate};
 use safesh_policy::effect::{Decision, Reason};
 use safesh_policy::policy::Problem;
+use safesh_policy::spec::is_destructive;
 use safesh_policy::state::pending::{
     PathOperation, PendingCommand, PendingKind, PendingPathRequest, delete_pending,
     generate_pending_id, write_pending_command, write_pending_path,
@@ -47,6 +48,7 @@ struct Ask {
     pending_id: String,
     kind: PendingKind,
     request: Request,
+    destructive: bool,
 }
 
 /// Most prompts for one exec or open. An exec can need a command grant, then a path grant.
@@ -101,6 +103,7 @@ impl PolicyGate {
                         commands: commands.to_vec(),
                         command: Some(argv.join(" ")),
                     },
+                    destructive: is_destructive(argv),
                 }),
             },
             Err(e) => Block::text(messages::denied(
@@ -153,6 +156,7 @@ impl PolicyGate {
                         op: pending.operation,
                         command: argv.map(|a| a.join(" ")),
                     },
+                    destructive: argv.is_some_and(is_destructive),
                 }),
             },
             Err(e) => Block::text(messages::denied(
@@ -200,6 +204,7 @@ impl PolicyGate {
             request: ask.request.clone(),
             tmux: approval::tmux_location(&env),
             session: ctx.session_id.clone(),
+            destructive: ask.destructive,
         };
         let timing = approval::Timing {
             show: wait,
@@ -283,6 +288,7 @@ fn reason_text(decision: &Decision) -> Option<String> {
                 Reason::ProjectDirWriteBlocked => "project dir writes are blocked",
                 Reason::NotAllowed => "not allowed",
                 Reason::DangerousDelete => messages::DANGEROUS_DELETE,
+                Reason::DeleteOutside => messages::DELETE_OUTSIDE,
             }
             .to_string(),
         ),
@@ -452,15 +458,15 @@ mod tests {
     fn exec_with_two_blocked_paths_asks_for_a_path() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let exe = std::env::current_exe().unwrap();
-        let outside_dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let a = outside_dir.path().join("a");
-        let b = outside_dir.path().join("b");
+        // Git data in the project: a delete there asks.
+        let a = project.join(".git").join("a");
+        let b = project.join(".git").join("b");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         let mut host = HostEnv::from_process();
         host.home = dir.path().join("home");
+        // The temp dirs would allow it, so keep the project out of them.
         host.tmpdir = Some(dir.path().join("tmp"));
         host.state_dir = dir.path().join("state");
         // Not `/bin/rm`: on Windows that is not an absolute path.

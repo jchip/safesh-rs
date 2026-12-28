@@ -36,7 +36,10 @@ impl OnceGrant {
         let p = cfg.permissions.get_or_insert_with(Default::default);
         p.run.get_or_insert_with(Vec::new).extend(self.commands);
         p.read.get_or_insert_with(Vec::new).extend(self.read);
-        p.write.get_or_insert_with(Vec::new).extend(self.write);
+        p.write
+            .get_or_insert_with(Vec::new)
+            .extend(self.write.iter().cloned());
+        cfg.once_write.extend(self.write);
     }
 }
 

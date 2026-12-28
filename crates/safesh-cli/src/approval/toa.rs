@@ -1500,6 +1500,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         };
 
         let choice = channel.ask(
@@ -1584,6 +1585,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         };
         let choice = with_test_env(env.clone(), || {
             channel.ask(
@@ -1615,6 +1617,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 
@@ -1649,6 +1652,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         };
         for c in command.request.choices() {
             assert_eq!(ask(&command, &c.number().to_string()), Some(*c), "{c:?}");

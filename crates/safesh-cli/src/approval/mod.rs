@@ -518,6 +518,7 @@ pub fn cli_ask(
         request,
         tmux: tmux::location(&env),
         session: None,
+        destructive: false,
     };
     // Like the hook: a kill takes the prompt off every channel first.
     let signals = SignalStop::install();
@@ -664,6 +665,7 @@ mod fanout_tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 

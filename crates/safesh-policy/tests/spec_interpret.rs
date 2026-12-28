@@ -1,7 +1,7 @@
 //! Interpret stage: argv in, run/path/ask items out.
 
 use safesh_policy::effect::Access;
-use safesh_policy::spec::{Item, interpret};
+use safesh_policy::spec::{Item, interpret, is_destructive};
 
 fn go(parts: &[&str]) -> Vec<Item> {
     let argv: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
@@ -1680,4 +1680,42 @@ fn wrapped_interpreter_keeps_its_script() {
         go(&["timeout", "5", "node", "a.js"]),
         [run("timeout"), script("node", "a.js")]
     );
+}
+
+#[test]
+fn destructive_commands() {
+    let check =
+        |argv: &[&str]| is_destructive(&argv.iter().map(ToString::to_string).collect::<Vec<_>>());
+    for argv in [
+        &["rm", "-rf", "x"][..],
+        &["/bin/rm", "x"],
+        &["rmdir", "x"],
+        &["shred", "x"],
+        &["truncate", "-s0", "x"],
+        &["dd", "if=/dev/zero", "of=x"],
+        &["mkfs.ext4", "/dev/sda1"],
+        &["diskutil", "eraseDisk"],
+        &["mv", "a", "b"],
+        &["find", ".", "-delete"],
+        &["find", ".", "-exec", "rm", "{}", ";"],
+        &["find", "-L", ".", "-name", "x", "-delete"],
+        &["git", "-C", "sub", "clean", "-fdx"],
+        &["env", "A=1", "rm", "x"],
+        &["xargs", "rm"],
+        &["sudo", "rm", "x"],
+        &["timeout", "5", "git", "clean", "-f"],
+    ] {
+        assert!(check(argv), "{argv:?}");
+    }
+    for argv in [
+        &["make"][..],
+        &["cp", "a", "b"],
+        &["touch", "x"],
+        &["find", ".", "-name", "x"],
+        &["git", "status"],
+        &["xargs", "echo"],
+        &["echo", "rm"],
+    ] {
+        assert!(!check(argv), "{argv:?}");
+    }
 }

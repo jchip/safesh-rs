@@ -7,6 +7,7 @@ use safesh_analyze::{Analysis, AnalyzeOptions, Cwd, OpenKind, Word, analyze};
 use safesh_policy::effect::{Access, Decision};
 use safesh_policy::policy::Problem;
 use safesh_policy::rules::RuleAction;
+use safesh_policy::spec::is_destructive;
 
 use crate::context::Context;
 
@@ -15,6 +16,8 @@ pub struct Evaluation {
     pub analysis: Analysis,
     /// Problems in source order, each with the exec or open it came from.
     pub problems: Vec<(String, Problem)>,
+    /// An exec with a problem deletes or wipes data.
+    pub destructive: bool,
 }
 
 impl Evaluation {
@@ -32,6 +35,24 @@ impl Evaluation {
             .clone()
             .filter(|c| c.as_path() != base)
     }
+}
+
+/// Whether an exec deletes or wipes data. Unknown words count as written.
+fn exec_is_destructive(argv: &[Word]) -> bool {
+    let argv: Vec<String> = argv
+        .iter()
+        .map(|(Word::Known(s) | Word::Unknown(s))| s.clone())
+        .collect();
+    is_destructive(&argv)
+}
+
+/// Whether any command in `script` deletes or wipes data. `true` when it can't be parsed.
+pub fn script_is_destructive(script: &str) -> bool {
+    analyze(script, &AnalyzeOptions::default()).map_or(true, |a| {
+        a.execs
+            .iter()
+            .any(|e| !e.builtin && !e.function && exec_is_destructive(&e.argv))
+    })
 }
 
 fn known(w: &Word) -> Option<&str> {
@@ -53,6 +74,7 @@ pub fn evaluate(ctx: &Context, script: &str) -> Result<Evaluation, String> {
     };
     let analysis = analyze(script, &opts).map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
+    let mut destructive = false;
 
     for exec in &analysis.execs {
         if exec.builtin || exec.function {
@@ -78,6 +100,7 @@ pub fn evaluate(ctx: &Context, script: &str) -> Result<Evaluation, String> {
                 }],
             },
         };
+        destructive |= !found.is_empty() && exec_is_destructive(&exec.argv);
         problems.extend(found.into_iter().map(|p| (name.to_string(), p)));
     }
 
@@ -131,5 +154,9 @@ pub fn evaluate(ctx: &Context, script: &str) -> Result<Evaluation, String> {
             ));
         }
     }
-    Ok(Evaluation { analysis, problems })
+    Ok(Evaluation {
+        analysis,
+        problems,
+        destructive,
+    })
 }

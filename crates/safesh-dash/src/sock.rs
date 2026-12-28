@@ -161,6 +161,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                destructive: false,
             },
             deadline_ms: dash::now_ms() + 60_000,
         };

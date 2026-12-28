@@ -53,6 +53,9 @@ pub enum Reason {
     /// Would delete a dir that must never go: `/`, home, a workspace root, a temp dir, a system
     /// dir, or a dir holding one of these or a denied path. No grant can approve it.
     DangerousDelete,
+    /// Would delete something outside the workspace roots, temp dirs and `permissions.write`.
+    /// A prompt can't approve it; only a saved write grant can.
+    DeleteOutside,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

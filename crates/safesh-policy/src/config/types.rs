@@ -160,6 +160,10 @@ pub struct Config {
     /// Argv rules: allow, ask or deny by argv prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<crate::rules::Rule>>,
+    /// Entries of `permissions.write` approved for this run only. They don't allow deletes
+    /// outside the workspace. Never in a file.
+    #[serde(skip)]
+    pub once_write: Vec<String>,
     /// Keys this version does not know, including dropped ones. Kept so saves do not lose them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

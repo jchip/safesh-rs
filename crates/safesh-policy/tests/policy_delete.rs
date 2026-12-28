@@ -1,5 +1,5 @@
 //! Deletes get a stricter check than writes: only a path strictly inside the workspace, a temp
-//! dir or a granted write path is allowed without asking.
+//! dir or a saved write path is allowed. Anything else is denied.
 
 mod policy_common;
 use policy_common::*;
@@ -123,8 +123,8 @@ fn system_dirs_and_temp_dir_itself_are_refused() {
     ] {
         assert_eq!(t.go(&["rm", "-rf", p]), Dangerous, "{p}");
     }
-    assert_eq!(t.go(&["rm", "-rf", "/usr/bin"]), Ask);
-    assert_eq!(t.go(&["rm", "/dev/null"]), Ask);
+    assert_eq!(t.go(&["rm", "-rf", "/usr/bin"]), Deny);
+    assert_eq!(t.go(&["rm", "/dev/null"]), Deny);
 }
 
 #[test]
@@ -138,13 +138,13 @@ fn a_write_grant_cannot_unlock_a_critical_dir() {
 }
 
 #[test]
-fn home_dot_dirs_ask_though_they_are_writable() {
+fn home_dot_dirs_are_denied_though_they_are_writable() {
     let t = setup();
     let key = t.home.join(".ssh/id");
     let arg = key.to_string_lossy();
     assert_eq!(t.go(&["touch", &arg]), Allow);
-    assert_eq!(t.rm(&t.home.join(".ssh")), Ask);
-    assert_eq!(t.rm(&key), Ask);
+    assert_eq!(t.rm(&t.home.join(".ssh")), Deny);
+    assert_eq!(t.rm(&key), Deny);
     assert_eq!(t.go_with(&granted(t.cfg(), &key), &["rm", &arg]), Allow);
 }
 
@@ -172,8 +172,8 @@ fn mv_sources_are_checked_like_rm() {
     let home = t.home.to_string_lossy().into_owned();
     let proj = t.proj.to_string_lossy().into_owned();
     assert_eq!(t.go(&["mv", "src", "lib"]), Allow);
-    assert_eq!(t.go(&["mv", &ssh, "x"]), Ask);
-    assert_eq!(t.go(&["mv", "-t", "src", &ssh]), Ask);
+    assert_eq!(t.go(&["mv", &ssh, "x"]), Deny);
+    assert_eq!(t.go(&["mv", "-t", "src", &ssh]), Deny);
     assert_eq!(t.go(&["mv", ".git", "x"]), Ask);
     assert_eq!(t.go(&["mv", &home, "x"]), Dangerous);
     assert_eq!(t.go(&["mv", &proj, "/tmp/x"]), Dangerous);
@@ -213,10 +213,10 @@ fn a_symlink_is_checked_where_it_sits_and_where_it_points() {
     let t = setup();
     let from_home = t.home.join("into-proj");
     std::os::unix::fs::symlink(t.proj.join("src"), &from_home).unwrap();
-    assert_eq!(t.rm(&from_home), Ask);
+    assert_eq!(t.rm(&from_home), Deny);
     std::os::unix::fs::symlink(&t.home, t.proj.join("to-home")).unwrap();
     assert_eq!(t.go(&["rm", "-rf", "to-home/"]), Dangerous);
-    assert_eq!(t.go(&["rm", "-rf", "to-home/.ssh"]), Ask);
+    assert_eq!(t.go(&["rm", "-rf", "to-home/.ssh"]), Deny);
 }
 
 #[test]
@@ -252,7 +252,25 @@ fn find_deletes_are_checked_like_rm() {
         let argv = [&["find", "."], args].concat();
         assert_eq!(t.go(&argv), Dangerous, "{argv:?}");
     }
-    assert_eq!(t.go(&["find", &ssh, "-name", "id", "-delete"]), Ask);
-    assert_eq!(t.go(&["find", &home, "-name", "id", "-delete"]), Ask);
+    assert_eq!(t.go(&["find", &ssh, "-name", "id", "-delete"]), Deny);
+    assert_eq!(t.go(&["find", &home, "-name", "id", "-delete"]), Deny);
     assert_eq!(t.go(&["find", &home, "-delete"]), Dangerous);
+}
+
+#[test]
+fn a_once_grant_does_not_allow_a_delete_outside() {
+    // Auto drive can approve a write once. That must not open the path to `rm`.
+    let t = setup();
+    let docs = t.home.join("Documents");
+    let arg = docs.to_string_lossy().into_owned();
+    let mut c = granted(t.cfg(), &docs);
+    c.once_write = vec![arg.clone()];
+    assert_eq!(t.go_with(&c, &["touch", &arg]), Allow);
+    assert_eq!(t.go_with(&c, &["rm", "-rf", &arg]), Deny);
+    // Git data inside the workspace asks, and one approval is enough for it.
+    let git = t.proj.join(".git");
+    write(&git.join("HEAD"), "");
+    let mut c = granted(t.cfg(), &git);
+    c.once_write = vec![git.to_string_lossy().into_owned()];
+    assert_eq!(t.go_with(&c, &["rm", "-rf", ".git"]), Allow);
 }

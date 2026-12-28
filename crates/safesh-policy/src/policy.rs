@@ -236,8 +236,16 @@ impl Policy {
         let deno = Deno::new(&lists, host, cwd)?;
         let explicit_write = with_canonical(&abs(perms.write.as_deref().unwrap_or_default()));
         let roots = with_canonical(&abs(&roots));
+        let saved: Vec<String> = perms
+            .write
+            .iter()
+            .flatten()
+            .filter(|w| !config.once_write.contains(w))
+            .cloned()
+            .collect();
+        let saved_write = with_canonical(&abs(&saved));
         let delete =
-            delete::DeleteRules::new(config, cwd, host, &roots, &explicit_write, lists.deny_write);
+            delete::DeleteRules::new(config, cwd, host, &roots, &saved_write, lists.deny_write);
 
         Ok(Self {
             deno,

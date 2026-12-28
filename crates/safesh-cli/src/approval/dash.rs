@@ -167,6 +167,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         };
         (t, env, prompt)
     }

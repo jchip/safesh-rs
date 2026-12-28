@@ -6,6 +6,10 @@ use std::fmt::Write as _;
 pub const DANGEROUS_DELETE: &str = "removes a protected directory: /, home, a workspace root, \
     the temp dir, a system dir, or one that holds a protected path";
 
+/// Why a delete or move outside the workspace is refused. Goes in [`denied`].
+pub const DELETE_OUTSIDE: &str = "deletes are allowed only inside a workspace root, a temp dir or \
+    a path in permissions.write";
+
 /// A command that needs approval, with the retry menu.
 pub fn blocked(commands: &[String], pending_id: &str, reasons: &[String]) -> String {
     let mut msg = safesh_hooks::blocked_message(commands, pending_id);

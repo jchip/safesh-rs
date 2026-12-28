@@ -8,12 +8,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use safesh_policy::config::ApprovalConfig;
+use safesh_policy::host::HostEnv;
 use safesh_policy::policy::load_session_config;
 
 use serde_json::{Value, json};
 
 use crate::approval::{self, Choice, Prompt, Request};
-use crate::trace;
+use crate::evaluate::script_is_destructive;
+use crate::{cache, trace};
 
 /// Tools whose prompt asks the user a question rather than for a yes or no. They stay in the
 /// terminal.
@@ -32,7 +34,7 @@ pub fn run(stdin: &str, budget: Duration) -> u8 {
     let Some(mut prompt) = prompt(&root) else {
         return 0;
     };
-    let host = safesh_policy::host::HostEnv::from_process();
+    let host = HostEnv::from_process();
     let env = approval::Env::from_process(&host.state_dir);
     prompt.tmux = approval::tmux_location(&env);
     let cwd = Path::new(&prompt.cwd);
@@ -71,6 +73,12 @@ fn prompt(root: &Value) -> Option<Prompt> {
         Some(c) if tool == "Bash" => c.to_string(),
         _ => serde_json::to_string_pretty(input).unwrap_or_default(),
     };
+    // Claude shows the hook's rewrite, so look at the script it runs. A retry approves a
+    // blocked command, which only the user may do.
+    let destructive = tool == "Bash"
+        && (detail.contains("safesh retry")
+            || script_is_destructive(&detail)
+            || cached_script(&detail).is_some_and(|s| script_is_destructive(&s)));
     let remember = root
         .get("permission_suggestions")
         .and_then(Value::as_array)
@@ -86,7 +94,18 @@ fn prompt(root: &Value) -> Option<Prompt> {
         },
         tmux: None,
         session: text("session_id"),
+        destructive,
     })
+}
+
+/// The cached script that a `safesh run --id <id>` command runs.
+fn cached_script(command: &str) -> Option<String> {
+    let id = command
+        .split_once(" run --id ")?
+        .1
+        .split_whitespace()
+        .next()?;
+    cache::load(&HostEnv::from_process(), id).ok()
 }
 
 fn clip(s: String) -> String {
@@ -175,6 +194,18 @@ mod tests {
         };
         assert!(detail.contains("\"file_path\": \"/p/a.txt\""), "{detail}");
         assert!(remember);
+    }
+
+    #[test]
+    fn destructive_commands_are_marked() {
+        let marked = |c: &str| {
+            prompt(&input("Bash", &json!({ "command": c }), &json!([])))
+                .unwrap()
+                .destructive
+        };
+        assert!(marked("cd x && rm -rf y"));
+        assert!(marked("safesh retry-path --id=1 --choice=w1"));
+        assert!(!marked("make test"));
     }
 
     #[test]

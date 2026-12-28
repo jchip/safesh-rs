@@ -152,6 +152,7 @@ fn dangerous_deletes_are_denied_before_and_during_the_run() {
     std::fs::write(e.home.join("keep"), "x").unwrap();
     e.write("keep", "x");
     let proj = sh_word(&e.proj);
+    fake_tool(&e.proj, "rm");
     for script in [
         "rm -rf /",
         "rm -rf ~",
@@ -178,6 +179,9 @@ fn dangerous_deletes_are_denied_before_and_during_the_run() {
         // Expands to the project and home.
         "rm -rf ../*; echo after".to_string(),
         "rm -rf \"$TMPDIR\"; echo after".to_string(),
+        // An unset variable leaves `/`. The stub is a last line of defence.
+        "./rm -rf \"$BUILD_DIR\"/*; echo after".to_string(),
+        "./rm -rf \"$BUILD_DIR\"/; echo after".to_string(),
     ] {
         let r = e.hook_run(&script);
         assert_eq!(r.code, 126, "{script}: {} {}", r.stdout, r.stderr);
@@ -190,6 +194,22 @@ fn dangerous_deletes_are_denied_before_and_during_the_run() {
     }
     assert!(e.home.join("keep").exists());
     assert!(e.proj.join("keep").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_delete_outside_the_workspace_is_denied_during_the_run() {
+    let e = Env::new();
+    fake_tool(&e.proj, "rm");
+    let r = e.hook_run("./rm -rf \"$BUILD_DIR\"/usr/bin/*; echo after");
+    assert_eq!(r.code, 126, "{} {}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("deletes are allowed only inside"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("--id="), "{}", r.stderr);
+    assert!(!r.stdout.contains("RAN"), "{}", r.stdout);
 }
 
 #[test]
@@ -227,14 +247,18 @@ fn xargs_rm_asks() {
 #[test]
 fn find_exec_rm_follows_the_search_root() {
     // `{}` counts as a path under the search root, so inside the project it is allowed,
-    // like `rm` there; a root outside the allow lists asks.
+    // like `rm` there; a root outside the allow lists is denied.
     let e = Env::new();
     e.write("f", "x");
     let inside = e.hook(r"find . -name f -exec rm {} \;");
     assert_eq!(inside.decision(), "allow", "{}", inside.stdout);
     let outside = e.hook(r"find /etc -name nothing-here -exec rm {} \;");
     assert_ne!(outside.decision(), "allow", "{}", outside.stdout);
-    assert!(outside.reason().contains("BLOCKED"), "{}", outside.reason());
+    assert!(
+        outside.reason().contains("deletes are allowed only inside"),
+        "{}",
+        outside.reason()
+    );
 }
 
 #[test]
@@ -307,7 +331,12 @@ fn find_double_dash_and_bsd_f_outside_blocked() {
     ] {
         let h = e.hook(&cmd);
         assert_ne!(h.decision(), "allow", "{cmd}: {}", h.stdout);
-        assert!(h.reason().contains("BLOCKED"), "{cmd}: {}", h.reason());
+        assert!(
+            h.reason().contains("deletes are allowed only inside"),
+            "{cmd}: {}",
+            h.reason()
+        );
+        assert!(!h.reason().contains("--id="), "{cmd}: {}", h.reason());
     }
     let ok = e.hook("find -- . -name f -delete");
     assert_eq!(ok.decision(), "allow", "{}", ok.stdout);
@@ -359,7 +388,11 @@ fn rm_option_after_operand_outside_cwd_blocked() {
     let ok_path = sh_word(&e.proj.join("ok.txt"));
     let h = e.hook(&format!("cd {out} && rm {ok_path} -f"));
     assert_ne!(h.decision(), "allow", "{}", h.stdout);
-    assert!(h.reason().contains("PATH BLOCKED"), "{}", h.reason());
+    assert!(
+        h.reason().contains("deletes are allowed only inside"),
+        "{}",
+        h.reason()
+    );
 
     assert_eq!(e.hook("rm ok.txt -f").decision(), "allow");
     assert_eq!(e.hook("rm -f ok.txt").decision(), "allow");

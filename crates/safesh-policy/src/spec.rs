@@ -26,11 +26,27 @@ pub fn interpret(argv: &[String]) -> Vec<Item> {
     run(argv, false).items
 }
 
+/// Programs that destroy data by what they do, whatever their arguments. `mv`, `find -delete`
+/// and `git clean` depend on the arguments, so their parsers mark those.
+const DESTRUCTIVE: &[&str] = &[
+    "rm", "rmdir", "unlink", "shred", "srm", "truncate", "dd", "wipefs", "fdisk", "parted",
+    "diskutil",
+];
+
+/// Whether this argv deletes, moves away or wipes data, also through a wrapper such as `xargs`.
+/// A person must answer its prompts: auto drive leaves them alone.
+#[must_use]
+pub fn is_destructive(argv: &[String]) -> bool {
+    run(argv, false).destructive
+}
+
 #[derive(Default)]
 struct Out {
     items: Vec<Item>,
     /// A known writer was seen somewhere in the chain.
     writer: bool,
+    /// See [`is_destructive`].
+    destructive: bool,
 }
 
 impl Out {
@@ -54,6 +70,7 @@ impl Out {
             filtered,
         });
         self.writer = true;
+        self.destructive = true;
     }
 
     /// Whole paths that go away.
@@ -83,6 +100,7 @@ impl Out {
         let inner = run(argv, true);
         self.items.extend(inner.items);
         self.writer |= inner.writer;
+        self.destructive |= inner.destructive;
     }
 }
 
@@ -245,6 +263,8 @@ fn run(full: &[String], nested: bool) -> Out {
     };
     let name = base(prog);
     let args = &full[1..];
+    out.destructive =
+        DESTRUCTIVE.contains(&name) || name.starts_with("mkfs") || name.starts_with("newfs");
     if nested || !matches!(name, "bash" | "sh" | "dash" | "zsh") {
         out.items.push(match interp_script(name, args) {
             Some(script) => Item::RunScript {
@@ -1382,6 +1402,7 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 }
                 let inner = run(cmd, true);
                 out.writer |= inner.writer;
+                out.destructive |= inner.destructive;
                 exec_writer |= inner.writer;
                 let mut asked_rel = false;
                 for item in inner.items {
@@ -1455,6 +1476,7 @@ fn git(args: &[String], out: &mut Out) {
     }
     if args.get(i).is_some_and(|s| s == "clean") {
         out.write(dir.unwrap_or_else(|| ".".to_string()));
+        out.destructive = true;
     }
 }
 
@@ -1498,6 +1520,7 @@ fn env(args: &[String], out: &mut Out) -> Option<()> {
     }
     out.items.extend(inner.items);
     out.writer |= inner.writer;
+    out.destructive |= inner.destructive;
     Some(())
 }
 
@@ -1580,6 +1603,7 @@ fn xargs(args: &[String], out: &mut Out) -> Option<()> {
     }
     out.items.extend(inner.items);
     out.writer |= inner.writer;
+    out.destructive |= inner.destructive;
     Some(())
 }
 

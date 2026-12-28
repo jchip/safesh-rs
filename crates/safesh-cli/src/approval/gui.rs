@@ -375,6 +375,7 @@ mod windows_tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 
@@ -510,6 +511,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 
@@ -524,6 +526,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 

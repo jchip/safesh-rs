@@ -146,6 +146,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                destructive: false,
             },
             deadline_ms,
         };

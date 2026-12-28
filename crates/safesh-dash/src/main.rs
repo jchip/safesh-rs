@@ -6,7 +6,8 @@
 //! is open and any other can be picked from the list. A sound plays when a prompt arrives and repeats while
 //! prompts wait. The window comes to the front on arrival, and choices are ignored for a moment
 //! after that. Answer keys work only after a click in the window, so keys typed into another app
-//! can't answer. With auto drive on, every prompt is allowed once after a short countdown.
+//! can't answer. With auto drive on, every prompt is allowed once after a short countdown,
+//! except for commands that delete or wipe data.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -226,7 +227,7 @@ struct App {
     body_for: String,
     /// Prompts that came over the socket, each with its way back to the hook.
     sock: Vec<sock::Arrival>,
-    /// Auto drive: allow every prompt once after `AUTO_WAIT`. Never saved, so it starts off.
+    /// Auto drive: allow every prompt but destructive ones once after `AUTO_WAIT`. Never saved, so it starts off.
     auto: bool,
     /// When auto drive allows each waiting prompt, by prompt id. Empty while it is off.
     auto_due: HashMap<String, Instant>,
@@ -440,6 +441,10 @@ impl App {
             self.auto_due
                 .retain(|id, _| items.iter().any(|p| p.prompt.id == *id));
             items.retain(|p| {
+                // Deletes and wipes wait for the user.
+                if p.prompt.destructive {
+                    return true;
+                }
                 let due = *self
                     .auto_due
                     .entry(p.prompt.id.clone())
@@ -451,24 +456,16 @@ impl App {
                 false
             });
         }
-        let newest = items
-            .iter()
-            .rev()
-            .find(|p| {
-                !self
-                    .queue
-                    .items
-                    .iter()
-                    .any(|old| old.prompt.id == p.prompt.id)
-            })
-            .cloned();
+        let is_new = |p: &&PromptFile| !self.queue.items.iter().any(|q| q.prompt.id == p.prompt.id);
+        let newest = items.iter().rev().find(is_new).cloned();
+        let needs_user = items.iter().filter(is_new).any(|p| p.prompt.destructive);
         let arrived = self.queue.set(items, now);
         platform_set_waiting(self.queue.items.len());
         if platform_take_activated() {
             self.acknowledge();
         }
         let mut task = Task::none();
-        if arrived && self.auto {
+        if arrived && self.auto && !needs_user {
             // The toast counts down until the last prompt is due. No chime or focus.
             self.toast_until = self.auto_due.values().max().copied();
         } else if arrived {
@@ -1497,6 +1494,7 @@ mod tests {
             request,
             tmux: None,
             session: None,
+            destructive: false,
         };
         dash::write_prompt(dir, dash::App::Dash, &prompt, dash::now_ms() + 60_000).unwrap()
     }
@@ -1559,6 +1557,38 @@ mod tests {
         assert!(app.queue.items.is_empty());
         assert_eq!(app.queue.history.len(), 3);
         assert!(app.queue.history.iter().all(|d| d.outcome == Outcome::Auto));
+    }
+
+    #[test]
+    fn auto_drive_leaves_destructive_commands_to_the_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut app, _) = App::new(dir.to_path_buf(), None);
+        let _ = app.update(Message::ToggleAuto);
+        let prompt = safesh_approval::Prompt {
+            id: "a".into(),
+            cwd: "/p".into(),
+            request: Request::Path {
+                path: "/p/.git".into(),
+                op: PathOperation::Write,
+                command: Some("rm -rf .git".into()),
+            },
+            tmux: None,
+            session: None,
+            destructive: true,
+        };
+        let nonce =
+            dash::write_prompt(dir, dash::App::Dash, &prompt, dash::now_ms() + 60_000).unwrap();
+        let start = Instant::now();
+        let _ = app.tick(start);
+        assert!(app.next_auto(start).is_none(), "no countdown");
+        assert!(
+            app.alert.is_some() && app.chime.is_some(),
+            "alerts the user"
+        );
+        let _ = app.tick(start + AUTO_WAIT * 2);
+        assert_eq!(dash::read_answer(dir, dash::App::Dash, "a", &nonce), None);
+        assert_eq!(app.queue.items.len(), 1);
     }
 
     #[test]

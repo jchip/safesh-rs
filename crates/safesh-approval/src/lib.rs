@@ -49,6 +49,9 @@ pub struct Prompt {
     /// The agent's session id. The app shows each session's prompts in its own tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The command deletes or wipes data, so auto drive must leave the prompt to the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destructive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

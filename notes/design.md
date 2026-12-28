@@ -110,13 +110,15 @@ Rules:
 | Result | Path |
 |---|---|
 | Deny, no approval possible | `/` and its direct children, a drive or user dir (`/Volumes/x`, `/Users/x`), home, a workspace root, the temp dir itself, any dir above one of these, and any dir holding an existing `denyWrite` or safesh state path |
-| Allow | strictly inside a workspace root, a temp dir or a `permissions.write` path |
-| Ask | everything else, including `~/.*` dirs (writable by default), git data (`.git`, except `*.lock`) and a dir that holds a `.git` dir |
+| Allow | strictly inside a workspace root, a temp dir or a saved `permissions.write` path |
+| Ask | in one of those places: git data (`.git`, except `*.lock`) and a dir that holds a `.git` dir. Also anything inside a workspace root or write path as wide as home |
+| Deny, needs a saved write grant | everything else, including `~/.*` dirs (writable by default) |
 
-- A workspace root or write path as wide as home does not allow deletes in it. Approving a path at a prompt allows that exact path.
+- A workspace root or write path as wide as home does not allow deletes in it. Approving a path at a prompt allows that exact path. A once-grant for a write does not allow a delete outside the workspace, so auto drive can't open one.
 - A symlink is checked both where it sits and where it points.
 - `find` with a test that narrows the match (`-name '*.o'`) may start at a workspace root or temp dir. Without one, `find . -delete` counts as `rm -rf .`.
 - `rmdir` removes only empty dirs, so it stays a plain write.
+- A prompt from a destructive command (`spec::is_destructive`) is marked, and auto drive leaves it to the user.
 
 ### 4.4 Wrappers
 

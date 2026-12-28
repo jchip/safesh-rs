@@ -417,6 +417,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                destructive: false,
             },
             nonce: "n".into(),
             arrived_ms,

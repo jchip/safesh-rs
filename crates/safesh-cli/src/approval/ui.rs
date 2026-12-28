@@ -310,6 +310,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         }
     }
 
@@ -372,6 +373,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            destructive: false,
         };
         let s = screen(&p);
         assert_eq!(s[0], "  node");

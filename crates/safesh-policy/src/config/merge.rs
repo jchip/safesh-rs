@@ -109,5 +109,6 @@ pub fn merge_configs(base: &Config, over: &Config) -> Config {
             (b, o) => Some(b.iter().chain(o.iter()).flatten().cloned().collect()),
         },
         extra,
+        once_write: Vec::new(),
     }
 }
