@@ -1,4 +1,5 @@
 # Vendored from reubeno/brush b2f7782 with vendor/brush-check-open.patch applied.
+# vendor/brush-host-path.patch and vendor/brush-bad-substitution.patch go on top, in that order.
 [package]
 name = "brush-core"
 description = "Reusable core of a POSIX/bash shell (used by brush-shell)"

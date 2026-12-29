@@ -482,3 +482,66 @@ fn find_symlink_traversal_and_trailing_slash_blocked_at_runtime() {
     assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
     assert!(!e.proj.join("junk.txt").exists());
 }
+
+/// An expansion the parser can't read stops the script, as bash does. It never reaches a
+/// command as literal text (SSH-748).
+#[test]
+fn bad_substitution_stops_the_script() {
+    let e = Env::new();
+    for (script, shown) in [
+        ("O='a b'; printf '<%s>' ${=O}; echo after", "${=O}"),
+        ("x=1; echo \"a ${(f)x} b\"; echo after", "${(f)x}"),
+        ("cat <<E\n${=O}\nE\necho after", "${=O}"),
+        ("cat <<< ${=O}; echo after", "${=O}"),
+        ("echo ${}; echo after", "${}"),
+        ("y=${=O}; echo after", "${=O}"),
+        ("echo ${x:-${=O}}; echo after", "${=O"),
+        ("echo \"${x:-${=O}}\"; echo after", "${=O"),
+        ("for i in ${=O}; do echo $i; done; echo after", "${=O}"),
+        ("[[ ${=O} == a ]]; echo after", "${=O}"),
+        ("echo hi > ${=O}; echo after", "${=O}"),
+        ("echo {a,b}${=O}; echo after", "${=O}"),
+    ] {
+        let r = e.hook_run(script);
+        assert_ne!(r.code, 0, "{script}: {} {}", r.stdout, r.stderr);
+        assert_eq!(r.stdout, "", "{script}: {}", r.stderr);
+        assert!(
+            r.stderr.contains(&format!("bad substitution: {shown}")),
+            "{script}: {}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn bad_substitution_in_a_subshell_ends_only_the_subshell() {
+    let e = Env::new();
+    let r = e.hook_run("(echo ${=O}; echo in); echo \"out $?\"");
+    assert_eq!(r.stdout, "out 1\n", "{}", r.stderr);
+}
+
+#[test]
+fn literal_dollars_and_valid_expansions_are_not_bad_substitutions() {
+    let e = Env::new();
+    for (script, want) in [
+        (r#"echo \${=O} '${=O}' "\${=O}""#, "${=O} ${=O} ${=O}\n"),
+        (
+            r#"echo "$" a$ $% "$"{x} "a$ {b}" $\{x}"#,
+            "$ a$ $% ${x} a$ {b} ${x}\n",
+        ),
+        ("cat <<'E'\n${=O}\nE", "${=O}\n"),
+        ("cat <<E\n\\${=O} $ {x}\nE", "${=O} $ {x}\n"),
+        ("echo 'a b' | awk '{print $2}{print $NF}'", "b\nb\n"),
+        ("echo '${a' | sed 's/${a/X/'", "X\n"),
+        ("if false; then echo ${=O}; fi; echo ok", "ok\n"),
+        (
+            "x=abc; a=(1 2 3); r=x; echo ${x} ${#x} ${x:1:1} ${x/b/-} ${x^^} ${x%c} ${x#a} ${!r} ${a[@]} ${#a[@]} ${!a[@]} ${a[@]:1} ${x@Q} ${n:-d} ${n:+e} ${#} ${?} ${!x*}",
+            "abc 3 b a-c ABC ab bc abc 1 2 3 3 0 1 2 2 3 'abc' d 0 0 x\n",
+        ),
+        ("echo ${x:-{a,b}}", "{a,b}\n"),
+    ] {
+        let r = e.hook_run(script);
+        assert_eq!(r.code, 0, "{script}: {}", r.stderr);
+        assert_eq!(r.stdout, want, "{script}: {}", r.stderr);
+    }
+}

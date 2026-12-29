@@ -1,0 +1,68 @@
+# Applies on top of brush-host-path.patch. A `${...}` the parser cannot read is a fatal "bad
+# substitution" error, not literal text, also in a redirect target or here-doc.
+diff --git a/brush-core/src/expansion.rs b/brush-core/src/expansion.rs
+index 0679489..452e6df 100644
+--- a/brush-core/src/expansion.rs
++++ b/brush-core/src/expansion.rs
+@@ -863,6 +863,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
+         } else {
+             brush_parser::word::parse(word, &self.parser_options)?
+         };
++        reject_bad_substitution(&pieces)?;
+ 
+         let mut expansions = Vec::with_capacity(pieces.len());
+         for piece in pieces {
+@@ -1217,6 +1218,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
+         &mut self,
+         pieces: Vec<brush_parser::word::WordPieceWithSource>,
+     ) -> Result<Vec<WordField>, error::Error> {
++        reject_bad_substitution(&pieces)?;
++
+         let mut fields: Vec<WordField> = vec![];
+         let concatenation_joiner = self.shell.ifs_joiner();
+ 
+@@ -2307,6 +2310,29 @@ where
+     })
+ }
+ 
++/// Fails on a `${...}` the parser could not read. The parser yields it as a lone `$` text piece
++/// and then text that starts with `{`; nothing else yields that pair. As in bash, the error is
++/// fatal to a non-interactive shell.
++fn reject_bad_substitution(
++    pieces: &[brush_parser::word::WordPieceWithSource],
++) -> Result<(), error::Error> {
++    use brush_parser::word::WordPiece::Text;
++
++    for pair in pieces.windows(2) {
++        if let (Text(dollar), Text(rest)) = (&pair[0].piece, &pair[1].piece)
++            && dollar == "$"
++            && rest.starts_with('{')
++        {
++            let end = rest.find('}').map_or(rest.len(), |i| i + 1);
++            let err: error::Error =
++                error::ErrorKind::BadSubstitution(format!("${}", &rest[..end])).into();
++            return Err(err.into_fatal());
++        }
++    }
++
++    Ok(())
++}
++
+ fn may_contain_braces_to_expand(s: &str) -> bool {
+     // This is a completely inaccurate but quick heuristic used to see if
+     // it's even worth properly parsing the string to find brace expressions.
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index ef3b56f..22992ea 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -1214,6 +1214,10 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
+                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
+                     if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await
+                     {
++                        // A fatal expansion error in the target ends the shell, as in bash.
++                        if e.is_fatal() {
++                            return Err(e);
++                        }
+                         writeln!(params.stderr(&context.shell), "error: {e}")?;
+                         return Ok(ExecutionResult::general_error().into());
+                     }
