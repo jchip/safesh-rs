@@ -39,7 +39,7 @@ fn fix() -> Fix {
     write(&proj.join("setup.js"), "");
     write(&proj.join("deno.json"), "{}");
     write(&proj.join(".env"), "");
-    let outside = f.root.join("outside/evil.js");
+    let outside = f.root.join("outside").join("evil.js");
     write(&outside, "");
     let bin = f.root.join("bin");
     let other = f.root.join("other");
@@ -317,7 +317,7 @@ fn allow_listed_interpreter_stays_allowed() {
 fn granted_script_allowed_other_script_asks() {
     let fx = fix();
     let evil = path_str(&fx.outside);
-    let other = fx.f.root.join("outside/other.js");
+    let other = fx.f.root.join("outside").join("other.js");
     write(&other, "");
     let p = pol(&fx, &[&evil]);
     assert!(asks(&p, &["node", &evil], None, &fx.proj).is_empty());
@@ -373,7 +373,10 @@ fn script_not_written_yet_is_judged_by_its_path() {
     let p = pol(&fx, &[]);
     for name in INTERPRETERS {
         for argv in [script_forms(name, "gen.mjs"), script_forms(name, "sub/gen")].concat() {
-            assert!(asks(&p, &argv_refs(&argv), None, &fx.proj).is_empty(), "{argv:?}");
+            assert!(
+                asks(&p, &argv_refs(&argv), None, &fx.proj).is_empty(),
+                "{argv:?}"
+            );
         }
     }
     let missing = path_str(&fx.outside.with_file_name("gen.ts"));

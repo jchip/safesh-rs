@@ -185,9 +185,12 @@ fn dangerous_deletes_are_denied_before_and_during_the_run() {
     ] {
         let r = e.hook_run(&script);
         assert_eq!(r.code, 126, "{script}: {} {}", r.stdout, r.stderr);
+        // `/*` can start with `/bin`, a link to `/usr/bin` on Linux, which is denied as outside.
+        let outside_ok =
+            script.contains("\"/*") && r.stderr.contains("deletes are allowed only inside");
         assert!(
-            r.stderr.contains("removes a protected directory"),
-            "{}",
+            r.stderr.contains("removes a protected directory") || outside_ok,
+            "{script}: {}",
             r.stderr
         );
         assert!(!r.stdout.contains("after"), "{}", r.stdout);

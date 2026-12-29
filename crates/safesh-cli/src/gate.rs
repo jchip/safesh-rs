@@ -456,7 +456,9 @@ mod tests {
 
     #[test]
     fn exec_with_two_blocked_paths_asks_for_a_path() {
-        let dir = tempfile::tempdir().unwrap();
+        // Next to the test binary: a delete under the system temp dir is allowed.
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
         let project = dir.path().join("project");
         // Git data in the project: a delete there asks.
         let a = project.join(".git").join("a");
@@ -466,7 +468,6 @@ mod tests {
         std::fs::create_dir_all(&b).unwrap();
         let mut host = HostEnv::from_process();
         host.home = dir.path().join("home");
-        // The temp dirs would allow it, so keep the project out of them.
         host.tmpdir = Some(dir.path().join("tmp"));
         host.state_dir = dir.path().join("state");
         // Not `/bin/rm`: on Windows that is not an absolute path.
