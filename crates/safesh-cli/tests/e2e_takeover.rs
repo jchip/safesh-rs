@@ -63,6 +63,46 @@ const WRAPPERS: &[&str] = &[
 ];
 
 #[test]
+fn wrapped_commands_obey_rules_at_precheck_and_runtime() {
+    let e = Env::new();
+    e.write_global_config(
+        r#"{"permissions":{"run":["nice","nohup"]},"rules":[{"match":["env"],"action":"allow"},{"match":["git","--version"],"action":"deny"}]}"#,
+    );
+    for wrapper in WRAPPERS {
+        let h = e.hook(&format!("{wrapper} git --version"));
+        assert_eq!(h.decision(), "deny", "{wrapper}: {}", h.stdout);
+        assert!(h.reason().contains("denied by a rule"), "{}", h.reason());
+        // The command is unknown until execution, so this exercises the runtime gate too.
+        let r = e.hook_run(&format!(
+            "cmd=$(printf git); {wrapper} \"$cmd\" --version; echo survived"
+        ));
+        assert_eq!(r.code, 126, "{wrapper}: {} {}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("denied by a rule"),
+            "{wrapper}: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("survived"), "{wrapper}: {}", r.stdout);
+    }
+    for script in [
+        "printf x | xargs git --version",
+        "printf -- --version | xargs git",
+        "printf -- --version | xargs -I{} git {}",
+        r"find . -exec git --version \;",
+        "watch 'git --version'",
+        "flock lock -c 'git --version'",
+    ] {
+        let h = e.hook(script);
+        assert_eq!(h.decision(), "deny", "{script}: {}", h.stdout);
+        assert!(
+            h.reason().contains("denied by a rule"),
+            "{script}: {}",
+            h.reason()
+        );
+    }
+}
+
+#[test]
 fn script_behind_a_wrapper_runs_without_a_prompt_and_is_checked() {
     let t = t();
     for w in WRAPPERS {

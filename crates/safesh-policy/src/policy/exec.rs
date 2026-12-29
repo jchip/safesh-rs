@@ -58,8 +58,9 @@ impl Policy {
     pub fn check_exec(&self, argv: &[String], program: Option<&Path>, cwd: &Path) -> Vec<Problem> {
         let mut problems = Vec::new();
         let rule = rules::evaluate(&self.rules, argv);
+        let (items, commands) = spec::interpret_for_policy(argv);
         let mut outer = true;
-        for item in spec::interpret(argv) {
+        for item in items {
             let is_starter = matches!(item, Item::Starter(_));
             let (name, script) = match item {
                 Item::Run(name) | Item::Starter(name) => (name, None),
@@ -126,7 +127,19 @@ impl Policy {
                 };
             problems.push(Problem::Run { command, decision });
         }
-        if let Some(action @ (RuleAction::Ask | RuleAction::Deny)) = rule {
+        // A wrapper's allow rule must not hide a restriction on the command it starts.
+        // Inner allow rules do not grant permission to the wrapper or to another executable.
+        let restriction = rule
+            .into_iter()
+            .chain(commands.iter().filter_map(|cmd| {
+                if cmd.unknown_tail {
+                    rules::evaluate_unknown_tail(&self.rules, &cmd.argv)
+                } else {
+                    rules::evaluate(&self.rules, &cmd.argv)
+                }
+            }))
+            .max();
+        if let Some(action @ (RuleAction::Ask | RuleAction::Deny)) = restriction {
             problems.push(Problem::Rule { action });
         }
         problems

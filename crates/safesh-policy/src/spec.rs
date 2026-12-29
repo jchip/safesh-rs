@@ -72,6 +72,19 @@ pub fn interpret(argv: &[String]) -> Vec<Item> {
     run(argv, Nest::Top).items
 }
 
+/// Interpret once for policy, preserving wrapped arguments for rules on inner commands.
+#[must_use]
+pub(crate) fn interpret_for_policy(argv: &[String]) -> (Vec<Item>, Vec<WrappedCommand>) {
+    let out = run(argv, Nest::Top);
+    (out.items, out.commands)
+}
+
+pub(crate) struct WrappedCommand {
+    pub argv: Vec<String>,
+    /// Input supplies more words, or replaces this argv from the first uncertain word onward.
+    pub unknown_tail: bool,
+}
+
 /// The shells in this argv that the engine must take over before it starts the program.
 #[must_use]
 pub fn takeovers(argv: &[String]) -> Vec<Takeover> {
@@ -131,6 +144,7 @@ pub fn is_destructive(argv: &[String]) -> bool {
 #[derive(Default)]
 struct Out {
     items: Vec<Item>,
+    commands: Vec<WrappedCommand>,
     /// A known writer was seen somewhere in the chain.
     writer: bool,
     /// See [`is_destructive`].
@@ -140,6 +154,17 @@ struct Out {
 }
 
 impl Out {
+    /// Retain only the prefix whose values the wrapper's input cannot change.
+    fn input_args(&mut self, replacement: impl Fn(&str) -> bool, append: bool) {
+        for command in &mut self.commands {
+            if let Some(at) = command.argv.iter().position(|a| replacement(a)) {
+                command.argv.truncate(at);
+                command.unknown_tail = true;
+            }
+            command.unknown_tail |= append;
+        }
+    }
+
     fn write(&mut self, path: impl Into<String>) {
         self.items.push(Item::Path {
             path: path.into(),
@@ -199,6 +224,7 @@ impl Out {
     /// Adds `inner`, whose argv starts at index `at` of this one.
     fn merge(&mut self, inner: Out, at: usize) {
         self.items.extend(inner.items);
+        self.commands.extend(inner.commands);
         self.writer |= inner.writer;
         self.destructive |= inner.destructive;
         self.take(inner.takeovers, at);
@@ -406,6 +432,12 @@ fn run(full: &[String], nest: Nest) -> Out {
     let Some(prog) = full.first() else {
         return out;
     };
+    if nest != Nest::Top {
+        out.commands.push(WrappedCommand {
+            argv: full.to_vec(),
+            unknown_tail: false,
+        });
+    }
     let name = base(prog);
     let args = &full[1..];
     out.destructive =
@@ -1563,7 +1595,9 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 if cmd.is_empty() {
                     return None;
                 }
-                let inner = run(cmd, TAKEABLE);
+                let mut inner = run(cmd, TAKEABLE);
+                inner.input_args(|a| a.contains("{}"), false);
+                out.commands.extend(inner.commands);
                 out.take(inner.takeovers, i + 2);
                 out.texts.extend(inner.texts);
                 out.writer |= inner.writer;
@@ -2106,11 +2140,14 @@ fn parallel(args: &[String], p: &Parsed, out: &mut Out) -> Option<bool> {
     if !text.contains('{') {
         words.push("{}".to_string());
     }
-    let inner = run(&words, Nest::Out);
+    let mut inner = run(&words, Nest::Out);
+    inner.input_args(|a| a.contains('{'), false);
     if hides_command(&inner) {
+        out.commands.extend(inner.commands);
         return None;
     }
     out.items.extend(inner.items);
+    out.commands.extend(inner.commands);
     if inner.writer {
         out.ask(format!(
             "parallel {}: paths come from input",
@@ -2140,13 +2177,23 @@ fn xargs(args: &[String], out: &mut Out) -> Option<()> {
     };
     let p = parse(args, &syn)?;
     if p.operands.is_empty() {
-        out.inner(&["echo".to_string()]);
+        let mut inner = run(&["echo".to_string()], Nest::Out);
+        inner.input_args(|_| false, true);
+        out.merge(inner, 0);
         return Some(());
     }
-    let cmd = p.operands;
-    let mut inner = run(&cmd, TAKEABLE);
+    let replace = p
+        .last(&["-I", "-i", "-J", "--replace"])
+        .or_else(|| (p.has("-i") || p.has("--replace")).then_some("{}"));
+    let cmd = &p.operands;
+    let mut inner = run(cmd, TAKEABLE);
+    inner.input_args(
+        |a| replace.is_some_and(|r| a.contains(r)),
+        replace.is_none(),
+    );
     // The input would name the command, or become part of one.
     if hides_command(&inner) || matches!(inner.items[..], [Item::Run(_)]) && is_starter(&cmd[0]) {
+        out.commands.extend(inner.commands);
         out.ask(format!(
             "xargs {}: the command comes from input",
             base(&cmd[0])

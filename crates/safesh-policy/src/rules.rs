@@ -32,6 +32,17 @@ pub fn evaluate(rules: &[Rule], argv: &[String]) -> Option<RuleAction> {
         .max()
 }
 
+/// Restrictions that a wrapper's input could match after the known argv prefix. Input is
+/// unavailable to the gate, so a possible deny must remain a deny; an allow never grants here.
+pub(crate) fn evaluate_unknown_tail(rules: &[Rule], prefix: &[String]) -> Option<RuleAction> {
+    rules
+        .iter()
+        .filter(|r| r.action != RuleAction::Allow && !r.pattern.iter().any(|p| p == "|"))
+        .filter(|r| match_prefix_inner(&r.pattern, prefix, true, true))
+        .map(|r| r.action)
+        .max()
+}
+
 /// Like [`evaluate`], but a rule's leading element must match `argv[0]` as written. The basename
 /// rule is off, so a `git` pattern does not match `/usr/bin/git`.
 #[must_use]
@@ -118,17 +129,21 @@ fn element_matches(head: &str, tok: &str) -> bool {
 
 /// Prefix match. `first` enables the basename rule for the leading element.
 fn match_prefix(pat: &[String], argv: &[String], first: bool) -> bool {
+    match_prefix_inner(pat, argv, first, false)
+}
+
+fn match_prefix_inner(pat: &[String], argv: &[String], first: bool, unknown_tail: bool) -> bool {
     let Some((head, rest)) = pat.split_first() else {
         return true;
     };
     if head == "**" {
-        return (0..=argv.len()).any(|k| match_prefix(rest, &argv[k..], false));
+        return (0..=argv.len()).any(|k| match_prefix_inner(rest, &argv[k..], false, unknown_tail));
     }
     let Some((tok, tail)) = argv.split_first() else {
-        return false;
+        return unknown_tail;
     };
     let ok = element_matches(head, tok) || (first && command_name_differs(tok, head));
-    ok && match_prefix(rest, tail, false)
+    ok && match_prefix_inner(rest, tail, false, unknown_tail)
 }
 
 enum Piece {

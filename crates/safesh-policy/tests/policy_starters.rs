@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use policy_common::*;
 use safesh_policy::policy::{Policy, Problem};
+use safesh_policy::rules::{Rule, RuleAction};
 
 /// Each starter with the args that come before its command. `L` is a file in the project.
 const STARTERS: &[&[&str]] = &[
@@ -252,4 +253,126 @@ fn parallel_input_is_not_trusted() {
         runs(&fx.check(&p, &["parallel", "nice", ":::", "a"])),
         ["{}"]
     );
+}
+
+#[test]
+fn argv_restrictions_follow_commands_through_every_starter() {
+    let fx = fix();
+    for action in [RuleAction::Ask, RuleAction::Deny] {
+        let mut config = with_run(cfg(&fx.proj), &["git"]);
+        config.rules = Some(vec![Rule {
+            pattern: s(&["git", "push", "--force*"]),
+            action,
+        }]);
+        let p = policy(&config, &fx.proj, &fx.f.host);
+        for starter in STARTERS {
+            let argv = [*starter, &["git", "push", "--force-with-lease"]].concat();
+            let got = fx.check(&p, &argv);
+            assert!(got.contains(&Problem::Rule { action }), "{argv:?}: {got:?}");
+            let allowed = [*starter, &["git", "status"]].concat();
+            assert_eq!(fx.check(&p, &allowed), [], "{allowed:?}");
+        }
+    }
+}
+
+#[test]
+fn rules_cover_nested_wrappers_and_find_xargs_commands() {
+    let fx = fix();
+    let mut config = with_run(cfg(&fx.proj), &["git", "find", "xargs"]);
+    config.rules = Some(vec![
+        Rule {
+            pattern: s(&["env"]),
+            action: RuleAction::Allow,
+        },
+        Rule {
+            pattern: s(&["git", "push", "--force*"]),
+            action: RuleAction::Deny,
+        },
+        Rule {
+            pattern: s(&["nice", "-n", "10"]),
+            action: RuleAction::Ask,
+        },
+    ]);
+    let p = policy(&config, &fx.proj, &fx.f.host);
+    for argv in [
+        &["env", "nice", "-n", "10", "git", "push", "--force"][..],
+        &["find", ".", "-exec", "env", "git", "push", "--force", ";"],
+        &["find", ".", "-execdir", "git", "push", "--force", "{}", "+"],
+        &[
+            "find", ".", "-ok", "git", "status", ";", "-exec", "git", "push", "--force", ";",
+        ],
+        &["xargs", "-n", "1", "env", "git", "push", "--force"],
+        &["parallel", "git", "push", "--force", ":::", "an-input"],
+    ] {
+        let got = fx.check(&p, argv);
+        assert!(
+            got.contains(&Problem::Rule {
+                action: RuleAction::Deny
+            }),
+            "{argv:?}: {got:?}"
+        );
+    }
+    assert_eq!(
+        fx.check(&p, &["env", "nice", "-n", "10", "git", "status"]),
+        [Problem::Rule {
+            action: RuleAction::Ask
+        }],
+    );
+    // Merely naming a denied command in another program's arguments is harmless.
+    assert_eq!(fx.check(&p, &["git", "show", "git", "push", "--force"]), []);
+}
+
+#[test]
+fn inner_allow_rule_does_not_authorize_a_different_program() {
+    let fx = fix();
+    let fake = fx.f.root.join("other/git");
+    exe(&fake);
+    let fake = fake.to_string_lossy().into_owned();
+    let mut config = cfg(&fx.proj);
+    config.rules = Some(vec![Rule {
+        pattern: s(&["git", "status"]),
+        action: RuleAction::Allow,
+    }]);
+    let p = policy(&config, &fx.proj, &fx.f.host);
+    assert_eq!(
+        runs(&fx.check(&p, &["env", &fake, "status"])),
+        [fake.as_str()]
+    );
+}
+
+#[test]
+fn restrictions_cannot_be_filled_in_from_wrapper_input() {
+    let fx = fix();
+    for action in [RuleAction::Ask, RuleAction::Deny] {
+        let mut config = with_run(cfg(&fx.proj), &["git", "xargs", "find"]);
+        config.rules = Some(vec![Rule {
+            pattern: s(&["git", "push", "**", "--force*"]),
+            action,
+        }]);
+        let p = policy(&config, &fx.proj, &fx.f.host);
+        for argv in [
+            &["xargs", "git", "push"][..],
+            &["xargs", "env", "git", "push"],
+            &["env", "xargs", "git", "push"],
+            &["xargs", "-I", "TOKEN", "git", "TOKEN"],
+            &["xargs", "--replace=TOKEN", "git", "push", "TOKEN"],
+            &["xargs", "-i", "git", "{}"],
+            &["xargs", "-J", "TOKEN", "git", "TOKEN"],
+            &["parallel", "git", "push", ":::", "--force"],
+            &["parallel", "git", "{1}", ":::", "push --force"],
+            &["find", ".", "-exec", "git", "push", "{}", ";"],
+        ] {
+            let got = fx.check(&p, argv);
+            assert!(got.contains(&Problem::Rule { action }), "{argv:?}: {got:?}");
+        }
+        for argv in [
+            &["xargs", "git", "status"][..],
+            &["parallel", "git", "status", ":::", "a"],
+            &["find", ".", "-exec", "git", "status", "{}", ";"],
+            // No replacement token occurs, so -I supplies no extra arguments to this command.
+            &["xargs", "-I", "TOKEN", "git", "push", "origin"],
+        ] {
+            assert_eq!(fx.check(&p, argv), [], "{argv:?}");
+        }
+    }
 }

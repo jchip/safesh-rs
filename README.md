@@ -87,6 +87,12 @@ New in the Rust version: argv `rules`, prefix patterns with `allow`, `ask` or `d
 { "rules": [ { "match": ["git", "push", "--force*"], "action": "ask" } ] }
 ```
 
+Ask and deny rules also apply to commands inside recognized wrappers, including nested
+`env`/`nice` chains, `find -exec`, `xargs`, and `parallel`. An allow rule on a wrapper cannot
+override an inner restriction. If input supplies arguments that could match an ask or deny
+rule, safesh applies that restriction conservatively because it cannot inspect those arguments
+before the wrapper runs.
+
 ### Workspace roots
 
 A workspace root is a dir the agent can treat as its own. The git checkout that holds the cwd is always a root. Add more with `workspaceRoots`:
