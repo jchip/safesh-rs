@@ -403,12 +403,12 @@ fn gate_still_blocks_denied_background_command_and_redirect() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+#[cfg_attr(windows, ignore = "uses POSIX sleep")]
 fn async_slow_expansion_does_not_block_foreground() {
     let e = Env::new();
     let script = r#"
 s=$SECONDS
-/bin/echo $(sleep 2; echo late) >/dev/null &
+env echo $(sleep 2; echo late) >/dev/null &
 echo "ext_fg=$((SECONDS - s))"
 echo $(sleep 2; echo late) >/dev/null &
 echo "builtin_fg=$((SECONDS - s))"
@@ -429,12 +429,12 @@ wait
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+#[cfg_attr(windows, ignore = "uses POSIX sleep")]
 fn last_pid_waits_for_slow_expansion_and_returns_real_id() {
     let e = Env::new();
     let script = r#"
 echo "self=$$"
-/bin/echo $(sleep 0.5; echo x) >/dev/null &
+env echo $(sleep 0.5; echo x) >/dev/null &
 p_echo=$!
 echo "echo_pid=$p_echo"
 wait $p_echo
@@ -463,14 +463,14 @@ kill -0 $p 2>/dev/null; echo "after=$?"
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "uses POSIX sleep and /bin/echo")]
+#[cfg_attr(windows, ignore = "uses POSIX sleep")]
 fn last_pid_no_process_cases_end_fast_and_never_leak_old_pid() {
     let e = Env::new();
     let cases = [
         ("function", "f() { sleep 2 >/dev/null 2>&1; }; f &"),
         ("builtin", "echo hi >/dev/null &"),
         ("not_found", "cmd=$(echo no_such_program_zz_98765); $cmd &"),
-        ("bad_redirect", "/bin/echo x > ./no-such-dir-zz/x &"),
+        ("bad_redirect", "env echo x > ./no-such-dir-zz/x &"),
     ];
 
     for (name, bg_cmd) in cases {
@@ -597,7 +597,7 @@ fn last_pid_times_out_on_fifo_and_slow_cmdsub() {
         ),
         (
             "slow_cmdsub",
-            "/bin/echo $(sleep 3; echo late) >/dev/null & p=$!; echo \"p=$p\"; wait",
+            "env echo $(sleep 3; echo late) >/dev/null & p=$!; echo \"p=$p\"; wait",
             false,
         ),
     ];
@@ -752,6 +752,7 @@ wait; echo "plain_wait_failed_jobs=$?"
 
 #[test]
 #[cfg_attr(windows, ignore = "uses POSIX signals and /bin/kill")]
+#[allow(clippy::too_many_lines)]
 fn synthetic_pid_is_safe_and_kill_ends_internal_job_without_signaling_outside() {
     let e = Env::new();
     let script = r#"
@@ -806,7 +807,7 @@ wait $canary 2>/dev/null || true
     for (name, pid) in [("p_sub", p_sub), ("p_grp", p_grp), ("p_neg", p_neg)] {
         assert_ne!(pid, self_pid, "{name} must not equal self pid");
         assert!(
-            pid >= 2_000_000_001 && pid <= i32::MAX as u32,
+            pid >= 2_000_000_001 && i32::try_from(pid).is_ok(),
             "{name} must be in safe synthetic range: {pid}"
         );
         assert_eq!(pid % 2, 1, "{name} must be odd: {pid}");
@@ -815,7 +816,10 @@ wait $canary 2>/dev/null || true
     assert_ne!(p_grp, p_neg);
     assert_ne!(p_sub, p_neg);
 
-    assert!(!r.stdout.contains("SUB_AFTER"), "killed subshell kept running");
+    assert!(
+        !r.stdout.contains("SUB_AFTER"),
+        "killed subshell kept running"
+    );
     assert!(!r.stdout.contains("GRP_AFTER"), "killed group kept running");
 
     assert_eq!(field(&r.stdout, "sub_alive_before"), "0");
@@ -895,7 +899,15 @@ fn kill_refuses_every_negative_target_and_own_process_group_survives() {
     .iter()
     .map(|c| c.replace("-P", &format!("-{pid}")))
     .collect();
-    commands.extend(["kill -0 -1", "kill -s 0 -- -1", "kill -n 0 -1", "kill -0 -- -0"].map(String::from));
+    commands.extend(
+        [
+            "kill -0 -1",
+            "kill -s 0 -- -1",
+            "kill -n 0 -1",
+            "kill -0 -- -0",
+        ]
+        .map(String::from),
+    );
 
     let mut problems = Vec::new();
     for c in &commands {

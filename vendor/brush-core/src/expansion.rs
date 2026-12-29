@@ -863,7 +863,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         } else {
             brush_parser::word::parse(word, &self.parser_options)?
         };
-        reject_bad_substitution(&pieces)?;
+        let pieces = settle_unparsed_braces(pieces)?;
 
         let mut expansions = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -1218,7 +1218,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         &mut self,
         pieces: Vec<brush_parser::word::WordPieceWithSource>,
     ) -> Result<Vec<WordField>, error::Error> {
-        reject_bad_substitution(&pieces)?;
+        let pieces = settle_unparsed_braces(pieces)?;
 
         let mut fields: Vec<WordField> = vec![];
         let concatenation_joiner = self.shell.ifs_joiner();
@@ -2320,27 +2320,38 @@ where
     })
 }
 
-/// Fails on a `${...}` the parser could not read. The parser yields it as a lone `$` text piece
-/// and then text that starts with `{`; nothing else yields that pair. As in bash, the error is
-/// fatal to a non-interactive shell.
-fn reject_bad_substitution(
-    pieces: &[brush_parser::word::WordPieceWithSource],
-) -> Result<(), error::Error> {
-    use brush_parser::word::WordPiece::Text;
+/// Handles each `${...}` the parser could not read. The parser yields it as a lone `$` text piece
+/// and then text that starts with `{`; nothing else yields that pair. `${!}` is `$!`, which the
+/// parser reads only without braces. Any other form is an error, which as in bash is fatal to a
+/// non-interactive shell.
+fn settle_unparsed_braces(
+    mut pieces: Vec<brush_parser::word::WordPieceWithSource>,
+) -> Result<Vec<brush_parser::word::WordPieceWithSource>, error::Error> {
+    use brush_parser::word::{Parameter, ParameterExpr, SpecialParameter, WordPiece};
 
-    for pair in pieces.windows(2) {
-        if let (Text(dollar), Text(rest)) = (&pair[0].piece, &pair[1].piece)
-            && dollar == "$"
-            && rest.starts_with('{')
-        {
+    for i in 1..pieces.len() {
+        let (WordPiece::Text(dollar), WordPiece::Text(rest)) =
+            (&pieces[i - 1].piece, &pieces[i].piece)
+        else {
+            continue;
+        };
+        if dollar != "$" || !rest.starts_with('{') {
+            continue;
+        }
+        let Some(after) = rest.strip_prefix("{!}").map(str::to_owned) else {
             let end = rest.find('}').map_or(rest.len(), |i| i + 1);
             let err: error::Error =
                 error::ErrorKind::BadSubstitution(format!("${}", &rest[..end])).into();
             return Err(err.into_fatal());
-        }
+        };
+        pieces[i - 1].piece = WordPiece::ParameterExpansion(ParameterExpr::Parameter {
+            parameter: Parameter::Special(SpecialParameter::LastBackgroundProcessId),
+            indirect: false,
+        });
+        pieces[i].piece = WordPiece::Text(after);
     }
 
-    Ok(())
+    Ok(pieces)
 }
 
 fn may_contain_braces_to_expand(s: &str) -> bool {

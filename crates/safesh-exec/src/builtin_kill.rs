@@ -175,6 +175,7 @@ impl ParseArgs for KillCommand {
 impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for KillCommand {
     type Error = Error;
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(
         self,
         context: ExecutionContext<'_, SE>,
@@ -285,12 +286,20 @@ impl<SE: brush_core::ShellExtensions> brush_core::builtins::Builtin<SE> for Kill
 
             if self.signal_zero {
                 if let Err(err) = sys::signal::check_signalable(pid) {
-                    writeln!(context.stderr(), "{}: ({pid}) - {err}", context.command_name)?;
+                    writeln!(
+                        context.stderr(),
+                        "{}: ({pid}) - {err}",
+                        context.command_name
+                    )?;
                     overall = ExecutionResult::general_error();
                 }
             } else if let Some(sig) = self.signal {
                 if let Err(err) = sys::signal::kill_process(pid, sig) {
-                    writeln!(context.stderr(), "{}: ({pid}) - {err}", context.command_name)?;
+                    writeln!(
+                        context.stderr(),
+                        "{}: ({pid}) - {err}",
+                        context.command_name
+                    )?;
                     overall = ExecutionResult::general_error();
                 }
             } else {
@@ -309,38 +318,36 @@ fn print_signals(
     signals: &[String],
 ) -> Result<ExecutionResult, Error> {
     let mut exit_code = ExecutionResult::success();
-    if !signals.is_empty() {
-        for s in signals {
-            enum PrintSignal {
-                Name(&'static str),
-                Num(i32),
-            }
-
-            let signal = if let Ok(n) = s.parse::<i32>() {
-                TrapSignal::try_from(n).map(|s| {
-                    PrintSignal::Name(s.as_str().strip_prefix("SIG").unwrap_or(s.as_str()))
-                })
-            } else {
-                TrapSignal::try_from(s.as_str()).map(|sig| {
-                    i32::try_from(sig).map_or(PrintSignal::Name(sig.as_str()), PrintSignal::Num)
-                })
-            };
-
-            match signal {
-                Ok(PrintSignal::Num(n)) => writeln!(context.stdout(), "{n}")?,
-                Ok(PrintSignal::Name(s)) => writeln!(context.stdout(), "{s}")?,
-                Err(e) => {
-                    writeln!(context.stderr(), "{e}")?;
-                    exit_code = ExecutionResult::general_error();
-                }
-            }
-        }
-    } else {
+    if signals.is_empty() {
         return brush_core::traps::format_signals(
             context.stdout(),
             TrapSignal::iterator().filter(|s| !matches!(s, TrapSignal::Exit)),
         )
         .map(|()| ExecutionResult::success());
+    }
+    for s in signals {
+        enum PrintSignal {
+            Name(&'static str),
+            Num(i32),
+        }
+
+        let signal = if let Ok(n) = s.parse::<i32>() {
+            TrapSignal::try_from(n)
+                .map(|s| PrintSignal::Name(s.as_str().strip_prefix("SIG").unwrap_or(s.as_str())))
+        } else {
+            TrapSignal::try_from(s.as_str()).map(|sig| {
+                i32::try_from(sig).map_or(PrintSignal::Name(sig.as_str()), PrintSignal::Num)
+            })
+        };
+
+        match signal {
+            Ok(PrintSignal::Num(n)) => writeln!(context.stdout(), "{n}")?,
+            Ok(PrintSignal::Name(s)) => writeln!(context.stdout(), "{s}")?,
+            Err(e) => {
+                writeln!(context.stderr(), "{e}")?;
+                exit_code = ExecutionResult::general_error();
+            }
+        }
     }
 
     Ok(exit_code)

@@ -513,6 +513,19 @@ fn bad_substitution_stops_the_script() {
     }
 }
 
+/// `${!}` is `$!`.
+#[test]
+#[cfg(unix)]
+fn braced_last_background_pid() {
+    let e = Env::new();
+    let r = e.hook_run(
+        "sleep 0.1 & p=$!; [ \"$p\" = \"${!}\" ] && [ \"$p\" = ${!} ] && echo \"same ${!}x\" | tr -d 0-9; wait ${!}; echo $?",
+    );
+    assert_eq!(r.stdout, "same x\n0\n", "{}", r.stderr);
+    let r = e.hook_run("echo \"[${!}]\"");
+    assert_eq!(r.stdout, "[]\n", "{}", r.stderr);
+}
+
 #[test]
 fn bad_substitution_in_a_subshell_ends_only_the_subshell() {
     let e = Env::new();
