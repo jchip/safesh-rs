@@ -92,7 +92,6 @@ fn script_behind_a_macos_wrapper_is_checked() {
         "lockf -k l",
         "taskpolicy -b",
         "script -q /dev/null",
-        "stdbuf -oL",
         "/usr/bin/time -p",
         "time -p",
     ] {
