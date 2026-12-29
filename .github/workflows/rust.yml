@@ -80,6 +80,8 @@ jobs:
   # Unix matrix steps use uname and tar, and Windows-only code needs its own clippy pass.
   windows:
     name: build (windows-x86_64)
+    # Off for pushes and PRs, since safesh isn't used on Windows. Start it by hand when needed.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     defaults:
       run:
