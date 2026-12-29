@@ -679,3 +679,32 @@ fn background_group_and_function_prompt_completes_without_leftover_pending() {
         );
     }
 }
+
+/// Answered in the hook: the run must not ask about the same command again.
+#[test]
+fn allow_once_in_the_hook_clears_an_ask() {
+    let t = T::new("1\n");
+    t.e.write("f", "x");
+    let h = t.hook("echo f | xargs rm");
+    assert_eq!(h.decision(), "allow", "{} {}", h.stdout, h.stderr);
+    let mut sh = std::process::Command::new(sh_path());
+    sh.arg("-c").arg(h.command());
+    let env = t.e.safesh(&[]);
+    sh.env_clear()
+        .envs(env.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .current_dir(&t.e.proj);
+    let r = Run::of(&sh.output().expect("spawn sh"));
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    assert!(!t.e.proj.join("f").exists());
+}
+
+/// Answered at runtime: the arguments are only known then.
+#[test]
+fn allow_once_at_runtime_clears_an_ask() {
+    let t = T::new("1\n");
+    t.e.write("f", "x");
+    let r = t.run("o=$(echo -f); echo f | xargs rm $o");
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    assert!(!t.e.proj.join("f").exists());
+    assert_eq!(t.log().matches("start").count(), 1, "{}", t.log());
+}

@@ -177,7 +177,7 @@ The tmux server starts the commands, and it is no child of the run (GitHub #2).
 
 ### 4.8 Reasons to always ask
 
-An `Ask` item or an ask rule has nothing a list can hold. Approving it, at any scope, covers one run (`Config::once_asks`).
+An `Ask` item or an ask rule has nothing a list can hold. Approving it, at any scope, covers that exact argv for one run (`Config::once_argvs`). Another command that asks for the same reason still asks. So does a rerun whose arguments changed, such as a new `mktemp` path.
 
 ## 5. Runtime denial
 

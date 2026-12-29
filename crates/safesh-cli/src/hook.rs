@@ -19,7 +19,6 @@ use safesh_policy::state::pending::{
 use crate::approval::once::{self, OnceGrant};
 use crate::approval::{self, Choice, Request};
 use crate::context::Context;
-use crate::evaluate::ask_reason;
 use crate::evaluate::{Evaluation, evaluate};
 use crate::gate::now_iso;
 use crate::retry::{Scope, save_command_grant, save_path_grant};
@@ -225,7 +224,8 @@ struct Ask {
     pending_id: String,
     kind: PendingKind,
     request: Request,
-    asks: Vec<String>,
+    /// See `PendingCommand::argvs`.
+    argvs: Vec<Vec<String>>,
 }
 
 fn ask_user(ctx: &Context, ask: &Ask, destructive: bool, budget: Duration) -> Option<Choice> {
@@ -301,7 +301,7 @@ fn answered(
     let session = input.session_id.as_deref();
     let mut grant = OnceGrant {
         script_id: id.to_string(),
-        asks: ask.asks.clone(),
+        argvs: ask.argvs.clone(),
         ..OnceGrant::default()
     };
     let saved = match &ask.request {
@@ -445,7 +445,7 @@ fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked
                         op: pending.operation,
                         command: Some(input.command.clone()),
                     },
-                    asks: Vec::new(),
+                    argvs: Vec::new(),
                 }),
             },
             Err(e) => Blocked::text(messages::denied(&pending.path, &[e.to_string()])),
@@ -453,7 +453,6 @@ fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked
     }
     let mut commands: Vec<String> = Vec::new();
     let mut reasons = Vec::new();
-    let asks: Vec<String> = ev.problems.iter().filter_map(ask_reason).collect();
     for (what, p) in &ev.problems {
         match p {
             Problem::Run { command, .. } => commands.push(command.clone()),
@@ -480,7 +479,7 @@ fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked
         id: generate_pending_id(),
         script_hash: id.to_string(),
         commands: commands.clone(),
-        asks: asks.clone(),
+        argvs: ev.argvs.clone(),
         cwd,
         project_dir: Some(ctx.project_dir.to_string_lossy().into_owned()),
         timeout: input.timeout,
@@ -498,7 +497,7 @@ fn block(ctx: &Context, ev: &Evaluation, id: &str, input: &HookInput) -> Blocked
                     commands,
                     command: Some(input.command.clone()),
                 },
-                asks,
+                argvs: pending.argvs,
             }),
         },
         Err(e) => Blocked::text(messages::denied(&commands.join(", "), &[e.to_string()])),

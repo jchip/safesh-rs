@@ -164,9 +164,10 @@ pub struct Config {
     /// outside the workspace. Never in a file.
     #[serde(skip)]
     pub once_write: Vec<String>,
-    /// Reasons to always ask that the user approved for this run only. Never in a file.
+    /// Full argvs whose asks the user approved for this run only. No list can hold an ask, and
+    /// another command with the same reason still asks. Never in a file.
     #[serde(skip)]
-    pub once_asks: Vec<String>,
+    pub once_argvs: Vec<Vec<String>>,
     /// Keys this version does not know, including dropped ones. Kept so saves do not lose them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

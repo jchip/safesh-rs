@@ -131,7 +131,7 @@ pub fn retry(id: &str, choice: &str) -> u8 {
         return fail(&e);
     }
     delete_pending(&host, id, PendingKind::Command);
-    let (commands, asks) = (p.commands.clone(), p.asks.clone());
+    let (commands, argvs) = (p.commands.clone(), p.argvs.clone());
     rerun(
         host,
         &cwd,
@@ -146,7 +146,7 @@ pub fn retry(id: &str, choice: &str) -> u8 {
                 .run
                 .get_or_insert_with(Vec::new);
             run.extend(commands);
-            c.once_asks.extend(asks);
+            c.once_argvs.extend(argvs);
         },
     )
 }

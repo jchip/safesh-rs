@@ -12,9 +12,9 @@ pub struct PendingCommand {
     pub id: String,
     pub script_hash: String,
     pub commands: Vec<String>,
-    /// Other reasons to ask. No list can hold them, so approving covers them for one run.
+    /// Full argvs with an ask. No list can hold an ask, so approving covers these for one run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<String>,
+    pub argvs: Vec<Vec<String>>,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir: Option<String>,

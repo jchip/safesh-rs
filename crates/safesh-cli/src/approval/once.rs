@@ -26,9 +26,9 @@ pub struct OnceGrant {
     pub read: Vec<String>,
     #[serde(default)]
     pub write: Vec<String>,
-    /// See `Config::once_asks`.
+    /// See `Config::once_argvs`.
     #[serde(default)]
-    pub asks: Vec<String>,
+    pub argvs: Vec<Vec<String>>,
     #[serde(default)]
     pub created_ms: u64,
 }
@@ -43,7 +43,7 @@ impl OnceGrant {
             .get_or_insert_with(Vec::new)
             .extend(self.write.iter().cloned());
         cfg.once_write.extend(self.write);
-        cfg.once_asks.extend(self.asks);
+        cfg.once_argvs.extend(self.argvs);
     }
 }
 
