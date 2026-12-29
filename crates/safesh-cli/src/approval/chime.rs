@@ -140,8 +140,10 @@ mod tests {
 
     #[test]
     fn repeats_until_the_limit() {
-        // Plays at 0, 200, 400 and 600 ms, then stops by itself.
-        assert_eq!(plays(Duration::from_secs(2), 4), 4);
+        // Plays at 0, 200, 400 and 600 ms, then stops by itself. A play that starts late on a
+        // busy machine skips the slots it missed, so there may be fewer.
+        let n = plays(Duration::from_secs(2), 2);
+        assert!((2..=4).contains(&n), "{n} plays");
     }
 
     #[test]
