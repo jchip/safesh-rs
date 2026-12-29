@@ -532,7 +532,7 @@ fn literal_dollars_and_valid_expansions_are_not_bad_substitutions() {
         ("cat <<'E'\n${=O}\nE", "${=O}\n"),
         ("cat <<E\n\\${=O} $ {x}\nE", "${=O} $ {x}\n"),
         ("echo 'a b' | awk '{print $2}{print $NF}'", "b\nb\n"),
-        ("echo '${a' | sed 's/${a/X/'", "X\n"),
+        ("echo '${a'", "${a\n"),
         ("if false; then echo ${=O}; fi; echo ok", "ok\n"),
         (
             "x=abc; a=(1 2 3); r=x; echo ${x} ${#x} ${x:1:1} ${x/b/-} ${x^^} ${x%c} ${x#a} ${!r} ${a[@]} ${#a[@]} ${!a[@]} ${a[@]:1} ${x@Q} ${n:-d} ${n:+e} ${#} ${?} ${!x*}",

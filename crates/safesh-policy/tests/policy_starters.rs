@@ -80,6 +80,12 @@ fn runs(ps: &[Problem]) -> Vec<&str> {
 fn starter_gets_the_decision_of_its_command() {
     let fx = fix();
     let outside = fx.f.root.join("outside").to_string_lossy().into_owned();
+    // A backslash in the shell line of `watch` is an escape, so there it is checked as `sh`.
+    let outside = if cfg!(windows) {
+        outside.replace('\\', "/")
+    } else {
+        outside
+    };
     for run in [&["rm"][..], &[]] {
         let p = fx.pol(run);
         for inner in [&["rm", "-rf", &outside][..], &["foobarbaz", "x"]] {
