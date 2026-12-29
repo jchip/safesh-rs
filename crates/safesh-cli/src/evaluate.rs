@@ -7,7 +7,7 @@ use safesh_analyze::{Analysis, AnalyzeOptions, Cwd, OpenKind, Word, analyze};
 use safesh_policy::effect::{Access, Decision};
 use safesh_policy::policy::Problem;
 use safesh_policy::rules::RuleAction;
-use safesh_policy::spec::is_destructive;
+use safesh_policy::spec::{self, TextKind, is_destructive};
 
 use crate::context::Context;
 
@@ -62,14 +62,125 @@ fn known(w: &Word) -> Option<&str> {
     }
 }
 
+/// The reason of a problem that no list can clear. Approving it covers this run only.
+pub fn ask_reason((what, p): &(String, Problem)) -> Option<String> {
+    match p {
+        Problem::Ask(r) => Some(r.clone()),
+        Problem::Rule {
+            action: RuleAction::Ask,
+        } => Some(format!("{what} matches an ask rule")),
+        _ => None,
+    }
+}
+
+/// What stops an exec, each with the command it came from. This includes shell text in its
+/// arguments, such as the command of a new tmux window.
+pub fn exec_problems(
+    ctx: &Context,
+    argv: &[String],
+    program: Option<&Path>,
+    cwd: &Path,
+) -> Vec<(String, Problem)> {
+    let name = argv.first().cloned().unwrap_or_default();
+    let mut found: Vec<_> = ctx
+        .policy
+        .check_exec(argv, program, cwd)
+        .into_iter()
+        .map(|p| (name.clone(), p))
+        .collect();
+    for t in spec::texts(argv) {
+        let dir = t
+            .dir
+            .as_ref()
+            .map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
+        match (t.kind, evaluate_in(ctx, &t.text, &dir)) {
+            (TextKind::Line, Ok(ev)) => found.extend(ev.problems),
+            (TextKind::Line, Err(_)) => {
+                found.push((
+                    name.clone(),
+                    Problem::Ask(format!("{name}: cannot read the command it runs")),
+                ));
+            }
+            (TextKind::Typed, ev) => found.extend(typed_problems(ctx, &name, &t.text, &dir, ev)),
+        }
+    }
+    found.retain(|f| ask_reason(f).is_none_or(|r| !ctx.config.once_asks.contains(&r)));
+    found
+}
+
+/// Text typed into a tmux window. It may be a command, an answer such as `y`, or a message, so
+/// a name that is no program is fine. safesh can't follow what it starts, so a script asks.
+fn typed_problems(
+    ctx: &Context,
+    name: &str,
+    text: &str,
+    cwd: &Path,
+    ev: Result<Evaluation, String>,
+) -> Vec<(String, Problem)> {
+    let ask = |why: &str| {
+        (
+            name.to_string(),
+            Problem::Ask(format!("{name} send-keys: {why}")),
+        )
+    };
+    let Ok(ev) = ev else {
+        return if spec::names_destructive(text) {
+            vec![ask(
+                "cannot read the text, and it names a command that deletes",
+            )]
+        } else {
+            Vec::new()
+        };
+    };
+    let mut found: Vec<_> = ev
+        .problems
+        .into_iter()
+        .filter(|(_, p)| match p {
+            Problem::Run { command, .. } => ctx.policy.finds_program(command, cwd),
+            _ => true,
+        })
+        .collect();
+    for exec in &ev.analysis.execs {
+        let argv: Vec<String> = exec
+            .argv
+            .iter()
+            .map(|(Word::Known(s) | Word::Unknown(s))| s.clone())
+            .collect();
+        let Some(prog) = argv.first() else { continue };
+        let unknown = exec.argv.iter().any(|w| known(w).is_none());
+        let sources = exec.builtin && matches!(prog.as_str(), "source" | ".") && argv.len() > 1;
+        let shell = spec::is_shell(safesh_policy::paths::command_name(prog))
+            && argv[1..].iter().any(|a| !a.starts_with('-') || a == "-c");
+        let script = safesh_policy::paths::has_path_sep(prog)
+            && ctx.policy.finds_program(prog, cwd)
+            && ctx.policy.is_agent_script(Path::new(prog), cwd);
+        if sources || shell || script || !spec::takeovers(&argv).is_empty() {
+            found.push(ask(&format!(
+                "`{}` starts a script it can't check",
+                argv.join(" ")
+            )));
+        } else if unknown && !exec.builtin && is_destructive(&argv) {
+            found.push(ask(&format!(
+                "cannot tell what `{}` deletes",
+                argv.join(" ")
+            )));
+        }
+    }
+    found
+}
+
 pub fn evaluate(ctx: &Context, script: &str) -> Result<Evaluation, String> {
+    evaluate_in(ctx, script, &ctx.base_cwd)
+}
+
+fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, String> {
     let mut env = BTreeMap::new();
     env.insert(
         "HOME".to_string(),
         ctx.host.home.to_string_lossy().into_owned(),
     );
     let opts = AnalyzeOptions {
-        base_cwd: ctx.base_cwd.clone(),
+        base_cwd: cwd.to_path_buf(),
         env,
     };
     let analysis = analyze(script, &opts).map_err(|e| e.to_string())?;
@@ -90,18 +201,21 @@ pub fn evaluate(ctx: &Context, script: &str) -> Result<Evaluation, String> {
             .map(|w| known(w).map(str::to_string))
             .collect();
         let found = match argv {
-            Some(argv) => ctx.policy.check_exec(&argv, None, cwd),
+            Some(argv) => exec_problems(ctx, &argv, None, cwd),
             // Some arguments are unknown: check the program now, its paths at runtime.
             None => match ctx.policy.check_run(name, cwd) {
                 d if d.is_allow() => Vec::new(),
-                decision => vec![Problem::Run {
-                    command: name.to_string(),
-                    decision,
-                }],
+                decision => vec![(
+                    name.to_string(),
+                    Problem::Run {
+                        command: name.to_string(),
+                        decision,
+                    },
+                )],
             },
         };
         destructive |= !found.is_empty() && exec_is_destructive(&exec.argv);
-        problems.extend(found.into_iter().map(|p| (name.to_string(), p)));
+        problems.extend(found);
     }
 
     // Pipeline-shaped rules such as `curl ** | sh` need the whole pipeline.

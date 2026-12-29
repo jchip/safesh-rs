@@ -215,9 +215,18 @@ fn shell_strings_are_read_only_when_plain() {
     let fx = fix();
     let p = fx.pol(&["ls"]);
     assert_eq!(fx.check(&p, &["watch", "ls -l"]), []);
-    assert_eq!(runs(&fx.check(&p, &["watch", "ls; foobarbaz"])), ["sh"]);
-    assert_eq!(runs(&fx.check(&p, &["watch", "A=1 ls"])), ["sh"]);
-    assert_eq!(runs(&fx.check(&p, &["flock", "L", "-c", "ls"])), ["sh"]);
+    // The engine takes the line over, so its text is checked instead of `sh`.
+    #[cfg(unix)]
+    for argv in [
+        &["watch", "ls; foobarbaz"][..],
+        &["watch", "A=1 ls"],
+        &["watch", "bash x.sh"],
+        &["flock", "L", "-c", "ls"],
+    ] {
+        assert_eq!(fx.check(&p, argv), [], "{argv:?}");
+        assert_eq!(safesh_policy::spec::texts(&s(argv)).len(), 1, "{argv:?}");
+        assert_eq!(safesh_policy::spec::takeovers(&s(argv)).len(), 1);
+    }
     assert_eq!(runs(&fx.check(&p, &["script", "-c", "ls", "L"])), ["sh"]);
 }
 

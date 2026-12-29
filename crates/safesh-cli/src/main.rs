@@ -297,6 +297,7 @@ pub(crate) fn execute(
     args: safesh_exec::ShellArgs,
     script_id: Option<String>,
     background: bool,
+    window: bool,
 ) -> u8 {
     trace::step("running the script");
     let nested_env = ctx.nested_env(script_id.as_deref());
@@ -305,6 +306,7 @@ pub(crate) fn execute(
         args,
         self_exe: self_exe(),
         nested_env,
+        window,
     };
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -361,20 +363,41 @@ fn run_cached(id: &str, session: Option<&str>, background: bool, pending: Option
         Ok(s) => s,
         Err(e) => return fail(&e),
     };
-    execute(ctx, command_args(script), Some(id.to_string()), background)
+    execute(
+        ctx,
+        command_args(script),
+        Some(id.to_string()),
+        background,
+        false,
+    )
 }
 
-fn shell(name: &str, args: &[String]) -> u8 {
-    let args = match safesh_exec::parse_bash_args(name, args) {
+fn shell(name: &str, raw_args: &[String]) -> u8 {
+    let args = match safesh_exec::parse_bash_args(name, raw_args) {
         Ok(a) => a,
         Err(e) => return fail(&e),
     };
+    let window = std::env::var(safesh_exec::ENV_WINDOW).is_ok_and(|v| v == "1");
+    // `tmux new-window 'make; exec zsh'` keeps the window open for a person. The engine has no
+    // prompt, so that shell is the real one, as in a window opened without a command.
+    #[cfg(unix)]
+    if window && args.command.is_none() && args.script.is_none() && on_terminal() {
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(name).args(raw_args).exec();
+        return fail(&format!("{name}: {e}"));
+    }
     let ctx = match Context::from_env() {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
     let script_id = std::env::var(context::ENV_SCRIPT).ok();
-    execute(ctx, args, script_id, false)
+    execute(ctx, args, script_id, false, window)
+}
+
+#[cfg(unix)]
+fn on_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn check(script: &str, session: Option<&str>) -> u8 {

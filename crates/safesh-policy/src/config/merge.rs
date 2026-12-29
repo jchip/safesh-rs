@@ -110,5 +110,6 @@ pub fn merge_configs(base: &Config, over: &Config) -> Config {
         },
         extra,
         once_write: Vec::new(),
+        once_asks: Vec::new(),
     }
 }

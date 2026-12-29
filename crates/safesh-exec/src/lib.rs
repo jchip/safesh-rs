@@ -15,6 +15,7 @@ use std::sync::Arc;
 use brush_builtins::{BuiltinSet, ShellBuilderExt as _};
 use brush_core::extensions::{DefaultProcessLauncher, ProcessLauncher, ShellExtensionsImpl};
 use brush_core::processes::{ChildProcess, LaunchRequest};
+use safesh_policy::spec::{self, Takeover};
 
 pub use args::{ShellArgs, parse_bash_args};
 pub use safesh_policy::effect::Access;
@@ -52,6 +53,7 @@ struct Ctx {
     self_exe: PathBuf,
     /// Env vars passed to nested shells so they rebuild the same policy.
     nested_env: Vec<(String, String)>,
+    window: bool,
 }
 
 /// `Default` is required by brush. A launcher without a context denies everything.
@@ -103,12 +105,14 @@ impl PolicyLauncher {
         if !shebang::is_shell(&req.program.to_string_lossy()) {
             let abs = req.working_dir.join(&req.program);
             if !ctx.gate.runs_in_engine(&abs, &req.working_dir) {
-                return Ok(());
+                return Self::take_over(ctx, req, add_self_pid);
             }
             // Start the shell the way the kernel would: `<shell> [opts] <script> <args>`.
             let exec = match shebang::classify_script(&abs) {
                 Some(shebang::ScriptKind::Shell(exec)) => exec,
-                Some(shebang::ScriptKind::Native) | None => return Ok(()),
+                Some(shebang::ScriptKind::Native) | None => {
+                    return Self::take_over(ctx, req, add_self_pid);
+                }
                 Some(shebang::ScriptKind::Unsupported(reason)) => {
                     return Err(abort(&format!("[SAFESH] BLOCKED: {reason}")));
                 }
@@ -149,13 +153,109 @@ impl PolicyLauncher {
     }
 
     fn set_nested_env(ctx: &Ctx, req: &mut LaunchRequest, add_self_pid: bool) {
-        let existing = std::env::var(ENV_PARENT_PIDS).unwrap_or_default();
-        let parent = next_parent_pids(&existing, std::process::id(), add_self_pid)
-            .map(|chain| (ENV_PARENT_PIDS.to_string(), chain));
-        for (k, v) in ctx.nested_env.iter().chain(parent.iter()) {
-            req.env.retain(|(ek, _)| ek != k);
-            req.env.push((k.clone(), v.clone()));
+        for (k, v) in Self::nested_env(ctx, add_self_pid, false) {
+            req.env.retain(|(ek, _)| *ek != k);
+            req.env.push((k, v));
         }
+    }
+
+    /// `detached`: for a tmux window. It outlives this run, so it must not signal it.
+    fn nested_env(ctx: &Ctx, add_self_pid: bool, detached: bool) -> Vec<(String, String)> {
+        let existing = std::env::var(ENV_PARENT_PIDS).unwrap_or_default();
+        let parents = next_parent_pids(&existing, std::process::id(), add_self_pid)
+            .filter(|_| !detached)
+            .unwrap_or_default();
+        let window = if detached || ctx.window { "1" } else { "" };
+        let mut env = ctx.nested_env.clone();
+        env.push((ENV_PARENT_PIDS.to_string(), parents));
+        env.push((ENV_WINDOW.to_string(), window.to_string()));
+        env
+    }
+
+    /// Puts `safesh shell` in place of each shell that the program would start itself
+    /// (`nice bash x.sh`, `tmux new-window 'bash x.sh'`). `env` sets the context on the command
+    /// line, since the script may have changed the env on the way (`env -i bash x.sh`), and a
+    /// tmux server has its own.
+    fn take_over(ctx: &Ctx, req: &mut LaunchRequest, add_self_pid: bool) -> Result<(), io::Error> {
+        let mut argv = vec![req.argv0.clone()];
+        argv.extend(req.args.iter().cloned());
+        // From the end, so earlier indexes stay valid.
+        let mut takeovers = spec::takeovers(&argv);
+        takeovers.sort_by_key(|t| match t {
+            Takeover::Shell { at } | Takeover::Script { at } | Takeover::Line { from: at, .. } => {
+                std::cmp::Reverse(*at)
+            }
+        });
+        let shell = |env_opts: Vec<String>, name: &str, detached: bool| {
+            let mut words = vec!["/usr/bin/env".to_string()];
+            words.extend(env_opts);
+            words.extend(
+                Self::nested_env(ctx, add_self_pid, detached)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}")),
+            );
+            words.push(ctx.self_exe.to_string_lossy().into_owned());
+            words.extend(["shell", "--shell-name", name, "--"].map(str::to_string));
+            words
+        };
+        for t in takeovers {
+            match t {
+                Takeover::Shell { at } => {
+                    let words = shell(Vec::new(), &argv[at], false);
+                    argv.splice(at..=at, words);
+                }
+                Takeover::Script { at } => {
+                    let abs = req.working_dir.join(&argv[at]);
+                    if !ctx.gate.runs_in_engine(&abs, &req.working_dir) {
+                        continue;
+                    }
+                    let exec = match shebang::classify_script(&abs) {
+                        Some(shebang::ScriptKind::Shell(exec)) if exec.chdir.is_none() => exec,
+                        Some(shebang::ScriptKind::Native) | None => continue,
+                        Some(shebang::ScriptKind::Shell(_)) => {
+                            return Err(abort("[SAFESH] BLOCKED: env -C in the shebang"));
+                        }
+                        Some(shebang::ScriptKind::Unsupported(reason)) => {
+                            return Err(abort(&format!("[SAFESH] BLOCKED: {reason}")));
+                        }
+                    };
+                    let mut opts = Vec::new();
+                    if exec.clear_env {
+                        opts.push("-i".to_string());
+                    }
+                    for k in exec.unset_vars {
+                        opts.extend(["-u".to_string(), k]);
+                    }
+                    opts.extend(exec.set_vars.iter().map(|(k, v)| format!("{k}={v}")));
+                    let mut words = shell(opts, &exec.interp, false);
+                    words.extend(exec.opts);
+                    argv.splice(at..at, words);
+                }
+                Takeover::Line {
+                    from,
+                    to,
+                    text,
+                    detached,
+                    then_next,
+                    escape,
+                } => {
+                    let mut words = shell(Vec::new(), "sh", detached);
+                    words.extend(["-c".to_string(), text]);
+                    let mut line = words
+                        .iter()
+                        .map(|w| spec::quote(w))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    for c in escape.chars() {
+                        line = line.replace(c, &format!("{c}{c}"));
+                    }
+                    let next = then_next.then(|| ";".to_string());
+                    argv.splice(from..to, std::iter::once(line).chain(next));
+                }
+            }
+        }
+        req.args = argv.split_off(1);
+        Ok(())
     }
 }
 
@@ -183,6 +283,9 @@ fn next_parent_pids(existing: &str, self_pid: u32, add_self_pid: bool) -> Option
 
 /// Set on nested shells: pids of every safesh above them, outermost first, `:`-separated.
 const ENV_PARENT_PIDS: &str = "SAFESH_PARENT_PIDS";
+
+/// `1` on every nested shell in a tmux window that safesh opened, else empty.
+pub const ENV_WINDOW: &str = "SAFESH_WINDOW";
 
 /// Prints the denial and stops the run. Children in a pipeline see a closed pipe and exit.
 fn abort(message: &str) -> io::Error {
@@ -302,6 +405,8 @@ pub struct RunConfig {
     pub self_exe: PathBuf,
     /// Env vars nested shells need to rebuild the same policy.
     pub nested_env: Vec<(String, String)>,
+    /// This shell runs in a tmux window that safesh opened.
+    pub window: bool,
 }
 
 /// Runs a script under the gate and returns its exit status.
@@ -310,6 +415,7 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
         args,
         self_exe,
         nested_env,
+        window,
     } = config;
     exit_on_child_denial();
     let launcher = PolicyLauncher {
@@ -317,6 +423,7 @@ pub async fn run(config: RunConfig, gate: Arc<dyn Gate>) -> Result<u8, ExecError
             gate,
             self_exe,
             nested_env,
+            window,
         })),
     };
     let mut shell = brush_core::Shell::builder_with_extensions::<Extensions>()

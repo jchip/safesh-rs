@@ -3,7 +3,11 @@
 //! Turns one argv into typed items: the program to run, the paths it reads or writes, and
 //! reasons to always ask. Command knowledge lives only here, as data.
 
+mod tmux;
+
 use crate::effect::Access;
+
+pub use tmux::names_destructive;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
@@ -23,11 +27,92 @@ pub enum Item {
     Ask(String),
 }
 
+/// A shell that another program would start, outside the engine. The engine puts itself in its
+/// place, so the policy needs no grant for the shell. Indexes are into the argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Takeover {
+    /// The word at `at` is a shell (`nice bash x.sh`).
+    Shell { at: usize },
+    /// The word at `at` is a path. When it is a shell script, its `#!` names the shell.
+    Script { at: usize },
+    /// The words in `from..to` are the shell command line `text`.
+    Line {
+        from: usize,
+        to: usize,
+        text: String,
+        /// It outlives this run, in a tmux window.
+        detached: bool,
+        /// A tmux `;` was attached to the last word, so another tmux command may follow.
+        then_next: bool,
+        /// Characters that tmux expands in the line first. Doubled, they stand for themselves.
+        escape: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    /// A command line some shell will run. The engine takes it over, see [`Takeover::Line`].
+    Line,
+    /// Keys typed into whatever runs in a tmux window. The engine can't take that over.
+    Typed,
+}
+
+/// Shell text inside an argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Text {
+    pub text: String,
+    pub kind: TextKind,
+    /// The dir it starts in, when the argv says so.
+    pub dir: Option<String>,
+}
+
 /// Interpret one argv (`argv[0]` is the program as written) into run, path and ask items.
 #[must_use]
 pub fn interpret(argv: &[String]) -> Vec<Item> {
-    run(argv, false).items
+    run(argv, Nest::Top).items
 }
+
+/// The shells in this argv that the engine must take over before it starts the program.
+#[must_use]
+pub fn takeovers(argv: &[String]) -> Vec<Takeover> {
+    run(argv, Nest::Top).takeovers
+}
+
+/// Shell text in this argv, to check like a script.
+#[must_use]
+pub fn texts(argv: &[String]) -> Vec<Text> {
+    run(argv, Nest::Top).texts
+}
+
+/// Whether `name` is a shell the engine stands in for.
+#[must_use]
+pub fn is_shell(name: &str) -> bool {
+    matches!(name, "bash" | "sh" | "dash" | "zsh")
+}
+
+/// One word quoted for a shell.
+#[must_use]
+pub fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Who starts a command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nest {
+    /// The engine.
+    Top,
+    /// Another program, from an argv the engine can change.
+    Takeable,
+    /// Another program, out of reach. A shell there gets a run check like any program.
+    Out,
+}
+
+/// The takeover needs `/usr/bin/env`.
+const TAKEABLE: Nest = if cfg!(unix) {
+    Nest::Takeable
+} else {
+    Nest::Out
+};
 
 /// Programs that destroy data by what they do, whatever their arguments. `mv`, `find -delete`
 /// and `git clean` depend on the arguments, so their parsers mark those.
@@ -40,7 +125,7 @@ const DESTRUCTIVE: &[&str] = &[
 /// A person must answer its prompts: auto drive leaves them alone.
 #[must_use]
 pub fn is_destructive(argv: &[String]) -> bool {
-    run(argv, false).destructive
+    run(argv, Nest::Top).destructive
 }
 
 #[derive(Default)]
@@ -50,6 +135,8 @@ struct Out {
     writer: bool,
     /// See [`is_destructive`].
     destructive: bool,
+    takeovers: Vec<Takeover>,
+    texts: Vec<Text>,
 }
 
 impl Out {
@@ -99,11 +186,68 @@ impl Out {
         self.ask(format!("{cmd}: cannot read its arguments"));
     }
 
+    /// Adds a command that this one starts and the engine can't reach.
     fn inner(&mut self, argv: &[String]) {
-        let inner = run(argv, true);
+        self.merge(run(argv, Nest::Out), 0);
+    }
+
+    /// Adds the command that the last words of `args` make. `args` starts at index 1 of the argv.
+    fn inner_tail(&mut self, args: &[String], tail: &[String]) {
+        self.merge(run(tail, TAKEABLE), 1 + args.len() - tail.len());
+    }
+
+    /// Adds `inner`, whose argv starts at index `at` of this one.
+    fn merge(&mut self, inner: Out, at: usize) {
         self.items.extend(inner.items);
         self.writer |= inner.writer;
         self.destructive |= inner.destructive;
+        self.take(inner.takeovers, at);
+        self.texts.extend(inner.texts);
+    }
+
+    fn take(&mut self, takeovers: Vec<Takeover>, by: usize) {
+        self.takeovers
+            .extend(takeovers.into_iter().map(|t| match t {
+                Takeover::Shell { at } => Takeover::Shell { at: at + by },
+                Takeover::Script { at } => Takeover::Script { at: at + by },
+                Takeover::Line {
+                    from,
+                    to,
+                    text,
+                    detached,
+                    then_next,
+                    escape,
+                } => Takeover::Line {
+                    from: from + by,
+                    to: to + by,
+                    text,
+                    detached,
+                    then_next,
+                    escape,
+                },
+            }));
+    }
+
+    /// The words `from..to` of the argv are a command line for a shell.
+    fn line(&mut self, text: &str, from: usize, to: usize) {
+        if TAKEABLE == Nest::Out {
+            shell_string(text, self);
+            return;
+        }
+        self.destructive |= names_destructive(text);
+        self.takeovers.push(Takeover::Line {
+            from,
+            to,
+            text: text.to_string(),
+            detached: false,
+            then_next: false,
+            escape: "",
+        });
+        self.texts.push(Text {
+            text: text.to_string(),
+            kind: TextKind::Line,
+            dir: None,
+        });
     }
 }
 
@@ -257,9 +401,7 @@ fn parse(args: &[String], syn: &Syn) -> Option<Parsed> {
 
 // ---------------------------------------------------------------- dispatch
 
-/// `nested` is true for a command started by a wrapper (`env`, `xargs`, `find -exec`...).
-/// Such a shell is a real exec outside safesh, so it gets a run check like any program.
-fn run(full: &[String], nested: bool) -> Out {
+fn run(full: &[String], nest: Nest) -> Out {
     let mut out = Out::default();
     let Some(prog) = full.first() else {
         return out;
@@ -268,7 +410,14 @@ fn run(full: &[String], nested: bool) -> Out {
     let args = &full[1..];
     out.destructive =
         DESTRUCTIVE.contains(&name) || name.starts_with("mkfs") || name.starts_with("newfs");
-    if nested || !matches!(name, "bash" | "sh" | "dash" | "zsh") {
+    if nest == Nest::Takeable {
+        if is_shell(name) {
+            out.takeovers.push(Takeover::Shell { at: 0 });
+        } else if crate::paths::has_path_sep(prog) {
+            out.takeovers.push(Takeover::Script { at: 0 });
+        }
+    }
+    if nest == Nest::Out || !is_shell(name) {
         out.items.push(match interp_script(name, args) {
             Some(script) => Item::RunScript {
                 program: prog.clone(),
@@ -279,7 +428,7 @@ fn run(full: &[String], nested: bool) -> Out {
     }
     // Only the engine may start safesh: it sets the run's trusted env over the script's. A
     // wrapper passes the script's env through, so a fake `HOME` would pick the policy.
-    if nested && name.eq_ignore_ascii_case("safesh") {
+    if nest != Nest::Top && name.eq_ignore_ascii_case("safesh") {
         out.ask("safesh started by another program".to_string());
     }
     let ok = match name {
@@ -316,6 +465,8 @@ fn run(full: &[String], nested: bool) -> Out {
         }
         "xargs" => xargs(args, &mut out),
         "sudo" | "doas" => sudo(name, args, &mut out),
+        "tmux" if TAKEABLE == Nest::Out => None,
+        "tmux" => tmux::tmux(args, &mut out),
         _ => {
             if let Some(st) = STARTERS.iter().find(|s| s.name == name) {
                 // Unreadable args ask, whatever the starter's own name may do.
@@ -1412,7 +1563,9 @@ fn find(args: &[String], out: &mut Out) -> Option<()> {
                 if cmd.is_empty() {
                     return None;
                 }
-                let inner = run(cmd, true);
+                let inner = run(cmd, TAKEABLE);
+                out.take(inner.takeovers, i + 2);
+                out.texts.extend(inner.texts);
                 out.writer |= inner.writer;
                 out.destructive |= inner.destructive;
                 exec_writer |= inner.writer;
@@ -1791,14 +1944,14 @@ fn starter(st: &Starter, args: &[String], out: &mut Out) -> Option<bool> {
     if st.name == "arch" {
         let cmd = arch_command(args)?;
         if !cmd.is_empty() {
-            out.inner(cmd);
+            out.inner_tail(args, cmd);
         }
         return Some(!cmd.is_empty());
     }
     let p = st.parse(args)?;
     let ops = &p.operands[..];
     match st.name {
-        "env" => return env(&p, out),
+        "env" => return env(args, &p, out),
         "parallel" => return parallel(args, &p, out),
         "time" => {
             for f in p.vals(&["-o", "--output"]) {
@@ -1828,16 +1981,25 @@ fn starter(st: &Starter, args: &[String], out: &mut Out) -> Option<bool> {
         "lockf" | "flock" if ops.len() > 1 => {
             out.write(ops[0].clone());
             if st.name == "flock" && matches!(ops[1].as_str(), "-c" | "--command") {
-                shell_string(ops.get(2)?, out);
+                let at = 1 + args.len() - ops.len() + 2;
+                out.line(ops.get(2)?, at, at + 1);
                 return Some(true);
             }
         }
         "watch" if !p.has("-x") && !p.has("--exec") && !ops.is_empty() => {
             // watch hands the joined words to `sh -c`.
             let text = ops.join(" ");
+            let (from, to) = (1 + args.len() - ops.len(), 1 + args.len());
             match plain_words(&text, "") {
-                Some(words) => out.inner(&words),
-                None => shell_string(&text, out),
+                Some(words) => {
+                    let inner = run(&words, TAKEABLE);
+                    if inner.takeovers.is_empty() {
+                        out.merge(inner, 0);
+                    } else {
+                        out.line(&text, from, to);
+                    }
+                }
+                None => out.line(&text, from, to),
             }
             return Some(true);
         }
@@ -1855,7 +2017,7 @@ fn starter(st: &Starter, args: &[String], out: &mut Out) -> Option<bool> {
     if ops.len() <= lead {
         return Some(false);
     }
-    out.inner(&ops[lead..]);
+    out.inner_tail(args, &ops[lead..]);
     Some(true)
 }
 
@@ -1887,7 +2049,7 @@ fn arch_command(args: &[String]) -> Option<&[String]> {
     args.get(i..)
 }
 
-fn env(p: &Parsed, out: &mut Out) -> Option<bool> {
+fn env(args: &[String], p: &Parsed, out: &mut Out) -> Option<bool> {
     if p.has("-S") || p.has("--split-string") {
         return None;
     }
@@ -1904,7 +2066,7 @@ fn env(p: &Parsed, out: &mut Out) -> Option<bool> {
     if rest.is_empty() {
         return Some(false);
     }
-    let mut inner = run(rest, true);
+    let mut inner = run(rest, TAKEABLE);
     if let Some(dir) = p.last(&["-C", "--chdir"]) {
         for item in &mut inner.items {
             if let Item::Path { path, .. }
@@ -1915,9 +2077,7 @@ fn env(p: &Parsed, out: &mut Out) -> Option<bool> {
             }
         }
     }
-    out.items.extend(inner.items);
-    out.writer |= inner.writer;
-    out.destructive |= inner.destructive;
+    out.merge(inner, 1 + args.len() - rest.len());
     Some(true)
 }
 
@@ -1946,7 +2106,10 @@ fn parallel(args: &[String], p: &Parsed, out: &mut Out) -> Option<bool> {
     if !text.contains('{') {
         words.push("{}".to_string());
     }
-    let inner = run(&words, true);
+    let inner = run(&words, Nest::Out);
+    if hides_command(&inner) {
+        return None;
+    }
     out.items.extend(inner.items);
     if inner.writer {
         out.ask(format!(
@@ -1976,12 +2139,20 @@ fn xargs(args: &[String], out: &mut Out) -> Option<()> {
         ..Syn::default()
     };
     let p = parse(args, &syn)?;
-    let cmd = if p.operands.is_empty() {
-        vec!["echo".to_string()]
-    } else {
-        p.operands
-    };
-    let mut inner = run(&cmd, true);
+    if p.operands.is_empty() {
+        out.inner(&["echo".to_string()]);
+        return Some(());
+    }
+    let cmd = p.operands;
+    let mut inner = run(&cmd, TAKEABLE);
+    // The input would name the command, or become part of one.
+    if hides_command(&inner) || matches!(inner.items[..], [Item::Run(_)]) && is_starter(&cmd[0]) {
+        out.ask(format!(
+            "xargs {}: the command comes from input",
+            base(&cmd[0])
+        ));
+        return Some(());
+    }
     if inner.writer {
         inner
             .items
@@ -1991,10 +2162,24 @@ fn xargs(args: &[String], out: &mut Out) -> Option<()> {
             base(&cmd[0])
         )));
     }
-    out.items.extend(inner.items);
-    out.writer |= inner.writer;
-    out.destructive |= inner.destructive;
+    out.merge(inner, 1 + args.len() - cmd.len());
     Some(())
+}
+
+fn is_starter(prog: &str) -> bool {
+    STARTERS.iter().any(|s| s.name == base(prog))
+}
+
+/// Whether words added at the end could add to a shell line, or to tmux commands.
+fn hides_command(inner: &Out) -> bool {
+    inner
+        .takeovers
+        .iter()
+        .any(|t| matches!(t, Takeover::Line { .. }))
+        || inner
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Run(p) if base(p) == "tmux"))
 }
 
 fn sudo(name: &str, args: &[String], out: &mut Out) -> Option<()> {

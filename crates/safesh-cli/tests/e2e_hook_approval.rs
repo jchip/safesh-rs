@@ -600,3 +600,25 @@ fn approval_end_logs_request_offered_and_number() {
     assert_eq!(end["number"], 4, "{end}");
     assert_eq!(end["choice"], "Always allow (all projects)", "{end}");
 }
+
+/// An always-ask reason, and an ask rule, that the user approves in the prompt lets the run go on.
+#[test]
+fn approved_ask_only_problem_runs() {
+    for answer in ["1\n", "3\n", "4\n"] {
+        let t = T::new(answer);
+        t.e.write_global_config(
+            r#"{"approval":{"channels":["tmux"]},"rules":[{"match":["touch","**"],"action":"ask"}]}"#,
+        );
+        for (cmd, gone) in [
+            ("echo junk.txt | xargs rm", true),
+            ("touch junk.txt", false),
+        ] {
+            t.type_input(answer);
+            t.e.write("junk.txt", "x");
+            let h = t.hook(&format!("{cmd}; echo after"));
+            let r = t.e.sh(&h.command());
+            assert_eq!(r.stdout, "after\n", "{answer} {cmd}: {}", r.stderr);
+            assert_eq!(!t.e.proj.join("junk.txt").exists(), gone, "{cmd}");
+        }
+    }
+}

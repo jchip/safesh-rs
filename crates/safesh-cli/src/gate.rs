@@ -20,6 +20,7 @@ use safesh_policy::state::pending::{
 use crate::approval::once::OnceGrant;
 use crate::approval::{self, Choice, Request};
 use crate::context::Context;
+use crate::evaluate::{ask_reason, exec_problems};
 use crate::retry::{Scope, save_command_grant, save_path_grant};
 use crate::{messages, trace};
 use serde_json::json;
@@ -35,7 +36,7 @@ pub struct PolicyGate {
 /// A stop the gate hands back: the message, and the prompt to show if the user can approve it.
 struct Block {
     message: String,
-    ask: Option<Ask>,
+    ask: Option<Box<Ask>>,
 }
 
 impl Block {
@@ -49,6 +50,7 @@ struct Ask {
     kind: PendingKind,
     request: Request,
     destructive: bool,
+    asks: Vec<String>,
 }
 
 /// Most prompts for one exec or open. An exec can need a command grant, then a path grant.
@@ -77,6 +79,7 @@ impl PolicyGate {
         argv: &[String],
         cwd: &Path,
         reasons: &[String],
+        asks: Vec<String>,
     ) -> Block {
         let Some(script) = &self.script_id else {
             return Block::text(messages::denied(&commands.join(", "), reasons));
@@ -86,6 +89,7 @@ impl PolicyGate {
             id: generate_pending_id(),
             script_hash: script.clone(),
             commands: commands.to_vec(),
+            asks: asks.clone(),
             cwd: cwd.to_string_lossy().into_owned(),
             project_dir: Some(ctx.project_dir.to_string_lossy().into_owned()),
             timeout: None,
@@ -96,7 +100,7 @@ impl PolicyGate {
         match write_pending_command(&ctx.host, &pending) {
             Ok(()) => Block {
                 message: messages::blocked(commands, &pending.id, reasons),
-                ask: Some(Ask {
+                ask: Some(Box::new(Ask {
                     pending_id: pending.id,
                     kind: PendingKind::Command,
                     request: Request::Command {
@@ -104,7 +108,8 @@ impl PolicyGate {
                         command: Some(argv.join(" ")),
                     },
                     destructive: is_destructive(argv),
-                }),
+                    asks,
+                })),
             },
             Err(e) => Block::text(messages::denied(
                 &commands.join(", "),
@@ -148,7 +153,7 @@ impl PolicyGate {
                     path.is_dir(),
                     &pending.id,
                 ),
-                ask: Some(Ask {
+                ask: Some(Box::new(Ask {
                     pending_id: pending.id.clone(),
                     kind: PendingKind::Path,
                     request: Request::Path {
@@ -157,7 +162,8 @@ impl PolicyGate {
                         command: argv.map(|a| a.join(" ")),
                     },
                     destructive: argv.is_some_and(is_destructive),
-                }),
+                    asks: Vec::new(),
+                })),
             },
             Err(e) => Block::text(messages::denied(
                 &pending.path,
@@ -252,7 +258,10 @@ impl PolicyGate {
             Choice::Global => Scope::Global,
         };
         let session = ctx.session_id.as_deref();
-        let mut grant = OnceGrant::default();
+        let mut grant = OnceGrant {
+            asks: ask.asks.clone(),
+            ..OnceGrant::default()
+        };
         let saved = match &ask.request {
             Request::Command { commands, .. } => {
                 grant.commands.clone_from(commands);
@@ -303,10 +312,9 @@ impl PolicyGate {
         } else {
             req.cwd.join(req.program)
         };
-        let problems = self
-            .ctx()
-            .policy
-            .check_exec(&req.argv, Some(&program), req.cwd);
+        let found = exec_problems(&self.ctx(), &req.argv, Some(&program), req.cwd);
+        let asks: Vec<String> = found.iter().filter_map(ask_reason).collect();
+        let problems: Vec<Problem> = found.into_iter().map(|(_, p)| p).collect();
         if problems.is_empty() {
             return Ok(());
         }
@@ -354,7 +362,7 @@ impl PolicyGate {
         if commands.is_empty() {
             commands.push(argv0);
         }
-        Err(self.block_command(&commands, &req.argv, req.cwd, &reasons))
+        Err(self.block_command(&commands, &req.argv, req.cwd, &reasons, asks))
     }
 
     fn decide_open(&self, path: &Path, access: Access) -> Result<(), Block> {

@@ -228,12 +228,13 @@ fn mv_to_outside_asks() {
 }
 
 #[test]
-fn nested_shell_with_env_asks_at_pre_check() {
+#[cfg(unix)]
+fn nested_shell_with_env_is_checked_as_it_runs() {
     let e = Env::new();
     let t = "/etc/safesh-e2e-envbash";
-    let h = e.hook(&format!("env bash -c 'touch {t}'"));
-    assert_ne!(h.decision(), "allow", "{}", h.stdout);
-    assert!(h.reason().contains("BLOCKED"), "{}", h.reason());
+    let r = e.hook_run(&format!("env bash -c 'touch {t}'"));
+    assert_eq!(r.code, 126, "{}", r.stderr);
+    assert!(r.stderr.contains("BLOCKED"), "{}", r.stderr);
     assert_absent(t);
 }
 

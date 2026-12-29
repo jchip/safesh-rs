@@ -48,6 +48,7 @@ fn rerun(
         command_args(script),
         Some(script_id.to_string()),
         background,
+        false,
     )
 }
 
@@ -130,7 +131,7 @@ pub fn retry(id: &str, choice: &str) -> u8 {
         return fail(&e);
     }
     delete_pending(&host, id, PendingKind::Command);
-    let commands = p.commands.clone();
+    let (commands, asks) = (p.commands.clone(), p.asks.clone());
     rerun(
         host,
         &cwd,
@@ -145,6 +146,7 @@ pub fn retry(id: &str, choice: &str) -> u8 {
                 .run
                 .get_or_insert_with(Vec::new);
             run.extend(commands);
+            c.once_asks.extend(asks);
         },
     )
 }

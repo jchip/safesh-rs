@@ -22,7 +22,7 @@ pub struct Context {
     pub warnings: Vec<String>,
     pub approval: safesh_policy::config::ResolvedApproval,
     /// Merged config the policy was built from, so a runtime grant can rebuild it.
-    config: Config,
+    pub config: Config,
 }
 
 impl Context {

@@ -417,6 +417,22 @@ impl Policy {
         .is_ok_and(|found| same_path(&found, Path::new(abs)))
     }
 
+    /// Whether `command` names an existing program: a path, or a name on the session's PATH.
+    #[must_use]
+    pub fn finds_program(&self, command: &str, cwd: &Path) -> bool {
+        if has_path_sep(command) {
+            let abs = resolve_lexical(&cwd.to_string_lossy(), command);
+            return is_executable_file(Path::new(&abs));
+        }
+        deno_permissions::which::which_in(
+            HostSys::new(&self.host, cwd),
+            command,
+            self.host.path.clone(),
+            cwd.to_path_buf(),
+        )
+        .is_ok()
+    }
+
     /// Scripts in this agent session's own scratchpad are trusted, as in TS. A script the same
     /// command is about to write counts too.
     fn is_scratchpad_script(&self, abs: &str) -> bool {

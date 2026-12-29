@@ -23,6 +23,7 @@ fn cmd(id: &str) -> PendingCommand {
         id: id.into(),
         script_hash: "abc123".into(),
         commands: vec!["docker".into(), "kubectl".into()],
+        asks: Vec::new(),
         cwd: "/test/cwd".into(),
         project_dir: None,
         timeout: Some(5000),

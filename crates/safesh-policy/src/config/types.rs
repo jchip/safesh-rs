@@ -164,6 +164,9 @@ pub struct Config {
     /// outside the workspace. Never in a file.
     #[serde(skip)]
     pub once_write: Vec<String>,
+    /// Reasons to always ask that the user approved for this run only. Never in a file.
+    #[serde(skip)]
+    pub once_asks: Vec<String>,
     /// Keys this version does not know, including dropped ones. Kept so saves do not lose them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

@@ -1385,11 +1385,12 @@ fn nested_wrappers() {
 }
 
 #[test]
-fn wrapper_around_shell_gets_a_run_check() {
-    // `env` execs bash outside safesh, so the shell itself must be allowed.
+#[cfg(unix)]
+fn wrapper_around_shell_needs_no_grant_for_the_shell() {
+    // The engine takes the shell's place.
     assert_eq!(
         go(&["env", "A=1", "bash", "s.sh"]),
-        vec![st("env"), run("bash"), r("s.sh")]
+        vec![st("env"), r("s.sh")]
     );
 }
 
@@ -1593,8 +1594,9 @@ fn sudo_without_command() {
 }
 
 #[test]
-fn shells_under_wrappers_get_a_run_check() {
-    // `env` execs bash itself, outside safesh, so the payload is never seen by the gate.
+fn shells_under_wrappers_are_taken_over() {
+    // `env` would exec bash itself, outside safesh, so the engine takes its place. Where it
+    // can't, the shell gets a run check.
     for argv in [
         vec!["env", "bash", "-c", "rm -rf /"],
         vec!["xargs", "sh", "-c", "rm $0"],
@@ -1602,12 +1604,12 @@ fn shells_under_wrappers_get_a_run_check() {
     ] {
         let argv: Vec<String> = argv.into_iter().map(String::from).collect();
         let items = safesh_policy::spec::interpret(&argv);
-        assert!(
-            items
-                .iter()
-                .any(|i| matches!(i, safesh_policy::spec::Item::Run(p) if p.ends_with("sh"))),
-            "{argv:?}: {items:?}"
-        );
+        let taken = safesh_policy::spec::takeovers(&argv);
+        let checked = items
+            .iter()
+            .any(|i| matches!(i, safesh_policy::spec::Item::Run(p) if p.ends_with("sh")));
+        assert_eq!(checked, cfg!(windows), "{argv:?}: {items:?}");
+        assert_eq!(taken.is_empty(), cfg!(windows), "{argv:?}: {taken:?}");
     }
     let top: Vec<String> = ["bash", "-c", "ls"].into_iter().map(String::from).collect();
     assert!(safesh_policy::spec::interpret(&top).is_empty());

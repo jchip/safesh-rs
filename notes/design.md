@@ -125,16 +125,16 @@ Rules:
 | Wrapper | Handling |
 |---|---|
 | Starters: `env`, `nice`, `nohup`, `time`, `timeout`, `stdbuf`, `lockf`, `flock`, `caffeinate`, `taskpolicy`, `arch`, `setsid`, `ionice`, `chrt`, `watch`, `parallel`, `script` | check only the inner argv, plus the starter's own files (lock file, `time -o`). The starter gets no prompt and no grant. With no inner command it is checked by its own name. An unknown flag asks. `./nice` is not the `nice` on PATH, so it asks about itself |
-| `watch 'cmd'`, `flock -c`, `script -c` | the string goes to a shell outside safesh. `watch` with plain words is checked as an argv; anything else is checked as `sh` |
+| `watch 'cmd'`, `flock -c` | the string is a shell line: the engine takes it over, and the pre-check reads it like a script. `script -c` is checked as `sh` |
 | `parallel` | check the words before `:::`. Writers `ask`, since more paths come from input. It asks when the input holds the commands |
-| `xargs` | check `xargs <cmd>` as `<cmd>`; path args are unknown, so writers `ask` |
+| `xargs` | check `xargs <cmd>` as `<cmd>`; path args are unknown, so writers `ask`. It asks when the input would name the command (`xargs env`, `xargs tmux new-window`) |
 | `find -exec/-execdir/-ok` | check the `-exec` argv; `{}` counts as a path under the search root |
 | `sudo`, `doas` | always `ask` |
 | `bash -c`, `sh -c`, `bash script.sh` | re-exec safesh as the child shell, so the payload hits the hook |
 | `./script.sh` with a `sh`/`bash`/`dash`/`zsh` `#!` | same re-exec, when the script is under the project roots or in the session scratchpad. Shell-script tools on PATH (a git wrapper, `brew`) run natively |
 | `ssh`, `docker exec`, `kubectl exec` | the command runs elsewhere; check the outer command only |
 
-The nested-shell trick only covers shells started by our engine. A shell started by a wrapper (`env bash -c`, `xargs sh -c`, `find -exec sh -c`) is a real exec outside safesh, so it gets a normal run check, and `bash` is not on the default allowlist. A `bash` started by `make` or `python` is outside the boundary (section 3).
+A shell that another program starts is taken over too (GitHub #1). `spec::takeovers` says where the shell sits in the argv: after a starter, `xargs` or `find -exec`. The launcher puts `/usr/bin/env <context> safesh shell --` there, so `nice bash x.sh` needs no grant for `bash`, and each command in `x.sh` is checked. The context goes on the command line because the script may change the env on the way (`env -i bash x.sh`). A shell script given by path (`nice ./x.sh`) is handled the same way. `sudo`, `parallel` and Windows have no takeover, so there a shell gets a run check. A `bash` started by `make` or `python` is outside the boundary (section 3).
 
 ### 4.5 Redirects and builtins
 
@@ -158,6 +158,26 @@ Walk rules:
 - Wrappers like `env`, `xargs` and `bash -c` are plain commands here. Unwrapping happens in the shared Interpret stage, so the pre-check and the runtime can't disagree.
 - `source` and `.` targets are read checks. `cd` is not checked; it only moves the tracked cwd.
 - Control-plane commands pass through untouched: `safesh run|retry|retry-path`, plus `desh retry|retry-path` for one release. This applies only when the whole script is such calls, joined by `&&`/`;` or followed by a literal `cd`, with literal words and fd-duplication redirects only. Anything else takes the normal pre-check, where `safesh` is allowed by name. TS accepted any script that contained a retry call, which let other commands skip checks.
+
+### 4.7 tmux
+
+The tmux server starts the commands, and it is no child of the run (GitHub #2).
+
+| tmux command | Handling |
+|---|---|
+| `new-window`, `new-session`, `new-pane`, `split-window`, `respawn-*`, `display-popup`, `run-shell`, `pipe-pane` | the engine takes over the command. The pre-check reads it like a script. With no command, or only a shell (`zsh -l`), nothing changes |
+| `send-keys` | the text is checked as a command line. A name that is no program passes, so answers and messages do. Text that starts a script asks, since the engine can't follow it |
+| `source-file`, `bind-key`, `set-hook`, `if-shell`, `command-prompt`, `confirm-before`, `display-menu`, options that hold a command, `#(cmd)` in a format | ask |
+| an unknown command or flag | ask |
+
+- The window has the policy and session of the run that opened it, and outlives that run. Session and saved grants apply in it. An allow-once grant does not.
+- A denial ends the window only.
+- `exec zsh` at the end of a window command gives a real, unchecked shell, like a window opened without a command.
+- Text sent in pieces, or through `paste-buffer`, is not put together. This guards against accidents, not against an agent that wants around it.
+
+### 4.8 Reasons to always ask
+
+An `Ask` item or an ask rule has nothing a list can hold. Approving it, at any scope, covers one run (`Config::once_asks`).
 
 ## 5. Runtime denial
 
