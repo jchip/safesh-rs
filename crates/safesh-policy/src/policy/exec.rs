@@ -60,8 +60,9 @@ impl Policy {
         let rule = rules::evaluate(&self.rules, argv);
         let mut outer = true;
         for item in spec::interpret(argv) {
+            let is_starter = matches!(item, Item::Starter(_));
             let (name, script) = match item {
-                Item::Run(name) => (name, None),
+                Item::Run(name) | Item::Starter(name) => (name, None),
                 Item::RunScript { program, script } => (program, Some(script)),
                 Item::Path { path, access } => {
                     let decision = self.check_path(Path::new(&path), cwd, access);
@@ -83,6 +84,14 @@ impl Policy {
                 Some(p) if is_outer => p.to_string_lossy().into_owned(),
                 _ => name.clone(),
             };
+            // Its command is checked instead. A path counts only as the program PATH has (D2).
+            if is_starter
+                && (!has_path_sep(&target)
+                    || self
+                        .resolves_by_name(&resolve_lexical(&cwd.to_string_lossy(), &target), cwd))
+            {
+                continue;
+            }
             if is_outer
                 && !is_hard_denied_command(&target)
                 && rule == Some(RuleAction::Allow)

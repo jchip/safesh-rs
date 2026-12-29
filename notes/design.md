@@ -124,7 +124,9 @@ Rules:
 
 | Wrapper | Handling |
 |---|---|
-| `env`, `nice`, `nohup`, `time`, `timeout`, `stdbuf` | strip the wrapper and its flags; check the inner argv |
+| Starters: `env`, `nice`, `nohup`, `time`, `timeout`, `stdbuf`, `lockf`, `flock`, `caffeinate`, `taskpolicy`, `arch`, `setsid`, `ionice`, `chrt`, `watch`, `parallel`, `script` | check only the inner argv, plus the starter's own files (lock file, `time -o`). The starter gets no prompt and no grant. With no inner command it is checked by its own name. An unknown flag asks. `./nice` is not the `nice` on PATH, so it asks about itself |
+| `watch 'cmd'`, `flock -c`, `script -c` | the string goes to a shell outside safesh. `watch` with plain words is checked as an argv; anything else is checked as `sh` |
+| `parallel` | check the words before `:::`. Writers `ask`, since more paths come from input. It asks when the input holds the commands |
 | `xargs` | check `xargs <cmd>` as `<cmd>`; path args are unknown, so writers `ask` |
 | `find -exec/-execdir/-ok` | check the `-exec` argv; `{}` counts as a path under the search root |
 | `sudo`, `doas` | always `ask` |

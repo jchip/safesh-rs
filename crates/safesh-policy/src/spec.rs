@@ -7,8 +7,11 @@ use crate::effect::Access;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// A program to run, as written (`git`, `./tool`, `/usr/bin/env`). Wrappers yield their inner program too.
+    /// A program to run, as written (`git`, `./tool`, `/usr/bin/env`).
     Run(String),
+    /// A starter (`nice`, `env`, `lockf`...) whose command has its own items. It needs no grant,
+    /// unless the program is another one that only has the name.
+    Starter(String),
     /// An interpreter given a script operand (`node app.js`). The policy judges the script when it
     /// is an existing file, else `program` as a plain [`Item::Run`].
     RunScript { program: String, script: String },
@@ -311,11 +314,20 @@ fn run(full: &[String], nested: bool) -> Out {
             git(args, &mut out);
             Some(())
         }
-        "env" => env(args, &mut out),
-        "nice" | "nohup" | "time" | "timeout" | "stdbuf" => simple_wrapper(name, args, &mut out),
         "xargs" => xargs(args, &mut out),
         "sudo" | "doas" => sudo(name, args, &mut out),
-        _ => Some(()),
+        _ => {
+            if let Some(st) = STARTERS.iter().find(|s| s.name == name) {
+                // Unreadable args ask, whatever the starter's own name may do.
+                let started = starter(st, args, &mut out);
+                if started != Some(false) {
+                    out.items[0] = Item::Starter(prog.clone());
+                }
+                started.map(|_| ())
+            } else {
+                Some(())
+            }
+        }
     };
     if ok.is_none() {
         out.unreadable(name);
@@ -1482,17 +1494,402 @@ fn git(args: &[String], out: &mut Out) {
 
 // ---------------------------------------------------------------- wrappers
 
-fn env(args: &[String], out: &mut Out) -> Option<()> {
-    let syn = Syn {
-        short_val: "uCPSa",
-        long_val: &["unset", "chdir", "split-string", "argv0"],
-        stop: true,
-        ..Syn::default()
-    };
-    let p = parse(args, &syn)?;
+/// A command whose job is to start another one.
+struct Starter {
+    name: &'static str,
+    /// Flags with a value. Options end at the first operand.
+    syn: Syn,
+    /// Short flags without a value.
+    flags: &'static str,
+    /// Long flags without a value, or with one only as `--name=v`.
+    longs: &'static [&'static str],
+}
+
+const PLAIN: Syn = Syn {
+    short_val: "",
+    short_end: "",
+    long_val: &[],
+    stop: true,
+    modeish: false,
+};
+
+/// A flag that is not listed makes the starter ask, since the command could begin anywhere after it.
+const STARTERS: &[Starter] = &[
+    Starter {
+        name: "env",
+        syn: Syn {
+            short_val: "uCPSa",
+            long_val: &["unset", "chdir", "split-string", "argv0"],
+            ..PLAIN
+        },
+        flags: "i0v",
+        longs: &[
+            "ignore-environment",
+            "null",
+            "debug",
+            "block-signal",
+            "default-signal",
+            "ignore-signal",
+            "list-signal-handling",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "nice",
+        syn: Syn {
+            short_val: "n",
+            long_val: &["adjustment"],
+            ..PLAIN
+        },
+        // `-10` is the old form of `-n 10`.
+        flags: "0123456789",
+        longs: &["help", "version"],
+    },
+    Starter {
+        name: "nohup",
+        syn: PLAIN,
+        flags: "",
+        longs: &["help", "version"],
+    },
+    Starter {
+        name: "time",
+        syn: Syn {
+            short_val: "fo",
+            long_val: &["format", "output"],
+            ..PLAIN
+        },
+        flags: "ahlpqvV",
+        longs: &[
+            "append",
+            "portability",
+            "quiet",
+            "verbose",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "timeout",
+        syn: Syn {
+            short_val: "ks",
+            long_val: &["kill-after", "signal"],
+            ..PLAIN
+        },
+        flags: "fpv",
+        longs: &[
+            "foreground",
+            "preserve-status",
+            "verbose",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "stdbuf",
+        syn: Syn {
+            short_val: "ioe",
+            long_val: &["input", "output", "error"],
+            ..PLAIN
+        },
+        flags: "",
+        longs: &["help", "version"],
+    },
+    Starter {
+        name: "lockf",
+        syn: Syn {
+            short_val: "t",
+            ..PLAIN
+        },
+        flags: "knsw",
+        longs: &[],
+    },
+    Starter {
+        name: "flock",
+        syn: Syn {
+            short_val: "wE",
+            long_val: &["timeout", "wait", "conflict-exit-code"],
+            ..PLAIN
+        },
+        flags: "sxeunoFhV",
+        longs: &[
+            "shared",
+            "exclusive",
+            "unlock",
+            "nonblock",
+            "nb",
+            "close",
+            "no-fork",
+            "verbose",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "caffeinate",
+        syn: Syn {
+            short_val: "tw",
+            ..PLAIN
+        },
+        flags: "dimsu",
+        longs: &[],
+    },
+    Starter {
+        name: "taskpolicy",
+        syn: Syn {
+            short_val: "dgcpmjPStl",
+            ..PLAIN
+        },
+        flags: "bBasxX",
+        longs: &[],
+    },
+    // Its flags are words, see `arch_command`.
+    Starter {
+        name: "arch",
+        syn: PLAIN,
+        flags: "",
+        longs: &[],
+    },
+    Starter {
+        name: "setsid",
+        syn: PLAIN,
+        flags: "cfwhV",
+        longs: &["ctty", "fork", "wait", "help", "version"],
+    },
+    Starter {
+        name: "ionice",
+        syn: Syn {
+            short_val: "cnpPu",
+            long_val: &["class", "classdata", "pid", "pgid", "uid"],
+            ..PLAIN
+        },
+        flags: "thV",
+        longs: &["ignore", "help", "version"],
+    },
+    Starter {
+        name: "chrt",
+        syn: Syn {
+            short_val: "TPD",
+            long_val: &["sched-runtime", "sched-period", "sched-deadline"],
+            ..PLAIN
+        },
+        flags: "abdfimoprRvhV",
+        longs: &[
+            "all-tasks",
+            "batch",
+            "deadline",
+            "fifo",
+            "idle",
+            "max",
+            "other",
+            "pid",
+            "rr",
+            "reset-on-fork",
+            "verbose",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "watch",
+        syn: Syn {
+            short_val: "nq",
+            short_end: "d",
+            long_val: &["interval", "equexit"],
+            ..PLAIN
+        },
+        flags: "bcCegprtwxhv",
+        longs: &[
+            "beep",
+            "color",
+            "no-color",
+            "differences",
+            "errexit",
+            "chgexit",
+            "exec",
+            "precise",
+            "no-rerun",
+            "no-title",
+            "no-wrap",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "parallel",
+        syn: Syn {
+            short_val: "jnNLPIa",
+            long_val: &[
+                "jobs",
+                "max-procs",
+                "max-args",
+                "max-replace-args",
+                "max-lines",
+                "arg-file",
+                "colsep",
+                "delay",
+                "halt",
+                "joblog",
+                "retries",
+                "tagstring",
+                "timeout",
+            ],
+            ..PLAIN
+        },
+        flags: "0kmtuvX",
+        longs: &[
+            "bar",
+            "dry-run",
+            "eta",
+            "group",
+            "keep-order",
+            "line-buffer",
+            "no-notice",
+            "no-run-if-empty",
+            "null",
+            "progress",
+            "tag",
+            "ungroup",
+            "verbose",
+            "will-cite",
+            "help",
+            "version",
+        ],
+    },
+    Starter {
+        name: "script",
+        syn: Syn {
+            // BSD `-t SECONDS`. On Linux `-t` has another meaning, so there it asks.
+            short_val: if cfg!(target_os = "linux") { "c" } else { "ct" },
+            long_val: &["command"],
+            ..PLAIN
+        },
+        flags: "aeFfkqr",
+        longs: &["append", "return", "flush", "quiet", "help", "version"],
+    },
+];
+
+impl Starter {
+    /// `None` when a flag is unknown or lacks its value.
+    fn parse(&self, args: &[String]) -> Option<Parsed> {
+        let p = parse(args, &self.syn)?;
+        let known = |o: &Opt| match o.name.strip_prefix("--") {
+            Some(long) => self.longs.contains(&long) || self.syn.long_val.contains(&long),
+            None => o.name[1..].chars().all(|c| {
+                self.flags.contains(c)
+                    || self.syn.short_val.contains(c)
+                    || self.syn.short_end.contains(c)
+            }),
+        };
+        p.opts.iter().all(known).then_some(p)
+    }
+}
+
+/// Adds the items of the command that `st` starts, and the starter's own paths. `Some(false)` when
+/// it starts none, `None` when its args can't be read.
+fn starter(st: &Starter, args: &[String], out: &mut Out) -> Option<bool> {
+    if st.name == "arch" {
+        let cmd = arch_command(args)?;
+        if !cmd.is_empty() {
+            out.inner(cmd);
+        }
+        return Some(!cmd.is_empty());
+    }
+    let p = st.parse(args)?;
+    let ops = &p.operands[..];
+    match st.name {
+        "env" => return env(&p, out),
+        "parallel" => return parallel(args, &p, out),
+        "time" => {
+            for f in p.vals(&["-o", "--output"]) {
+                out.write(f);
+            }
+        }
+        // These act on running processes.
+        "ionice"
+            if ["-p", "-P", "-u", "--pid", "--pgid", "--uid"]
+                .iter()
+                .any(|f| p.has(f)) =>
+        {
+            return Some(false);
+        }
+        "chrt" if p.has("-p") || p.has("--pid") => return Some(false),
+        "taskpolicy" if p.has("-p") => return Some(false),
+        "script" => {
+            let sh = p.last(&["-c", "--command"]);
+            if sh.is_some() || ops.len() > 1 {
+                out.write(ops.first().map_or("typescript", String::as_str));
+            }
+            if let Some(sh) = sh {
+                shell_string(sh, out);
+                return Some(true);
+            }
+        }
+        "lockf" | "flock" if ops.len() > 1 => {
+            out.write(ops[0].clone());
+            if st.name == "flock" && matches!(ops[1].as_str(), "-c" | "--command") {
+                shell_string(ops.get(2)?, out);
+                return Some(true);
+            }
+        }
+        "watch" if !p.has("-x") && !p.has("--exec") && !ops.is_empty() => {
+            // watch hands the joined words to `sh -c`.
+            let text = ops.join(" ");
+            match plain_words(&text, "") {
+                Some(words) => out.inner(&words),
+                None => shell_string(&text, out),
+            }
+            return Some(true);
+        }
+        _ => {}
+    }
+    // Operands before the command: a duration, a priority or a file.
+    let lead = usize::from(matches!(
+        st.name,
+        "timeout" | "chrt" | "lockf" | "flock" | "script"
+    ));
+    // Newer versions of chrt take the priority as optional.
+    if st.name == "chrt" && ops.first().is_some_and(|a| a.parse::<u32>().is_err()) {
+        return None;
+    }
+    if ops.len() <= lead {
+        return Some(false);
+    }
+    out.inner(&ops[lead..]);
+    Some(true)
+}
+
+/// A command line that the starter hands to a shell outside safesh.
+fn shell_string(text: &str, out: &mut Out) {
+    out.inner(&["sh".to_string(), "-c".to_string(), text.to_string()]);
+}
+
+/// The words of a shell command line, when it has only plain words: no quoting, expansion,
+/// operator or assignment. `extra` lists more characters to accept.
+fn plain_words(text: &str, extra: &str) -> Option<Vec<String>> {
+    let plain =
+        |c: char| c.is_ascii_alphanumeric() || " _-./=:,@%+".contains(c) || extra.contains(c);
+    let words: Vec<String> = text.split_ascii_whitespace().map(str::to_string).collect();
+    (text.chars().all(plain) && !words.first()?.contains('=')).then_some(words)
+}
+
+/// What follows the flags of macOS `arch`.
+fn arch_command(args: &[String]) -> Option<&[String]> {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        i += match a.as_str() {
+            "-32" | "-64" | "-c" | "-h" | "-i386" | "-x86_64" | "-x86_64h" | "-arm64"
+            | "-arm64e" | "--help" | "--version" => 1,
+            "-arch" | "-d" | "-e" => 2,
+            _ => return None,
+        };
+    }
+    args.get(i..)
+}
+
+fn env(p: &Parsed, out: &mut Out) -> Option<bool> {
     if p.has("-S") || p.has("--split-string") {
-        out.ask("env: cannot read its arguments".to_string());
-        return Some(());
+        return None;
     }
     let mut rest = &p.operands[..];
     if rest.first().is_some_and(|a| a == "-") {
@@ -1505,7 +1902,7 @@ fn env(args: &[String], out: &mut Out) -> Option<()> {
         rest = &rest[1..];
     }
     if rest.is_empty() {
-        return Some(());
+        return Some(false);
     }
     let mut inner = run(rest, true);
     if let Some(dir) = p.last(&["-C", "--chdir"]) {
@@ -1521,52 +1918,45 @@ fn env(args: &[String], out: &mut Out) -> Option<()> {
     out.items.extend(inner.items);
     out.writer |= inner.writer;
     out.destructive |= inner.destructive;
-    Some(())
+    Some(true)
 }
 
-fn simple_wrapper(name: &str, args: &[String], out: &mut Out) -> Option<()> {
-    let syn = match name {
-        "nice" => Syn {
-            short_val: "n",
-            long_val: &["adjustment"],
-            stop: true,
-            ..Syn::default()
-        },
-        "time" => Syn {
-            short_val: "fo",
-            long_val: &["format", "output"],
-            stop: true,
-            ..Syn::default()
-        },
-        "timeout" => Syn {
-            short_val: "ks",
-            long_val: &["kill-after", "signal"],
-            stop: true,
-            ..Syn::default()
-        },
-        "stdbuf" => Syn {
-            short_val: "ioe",
-            long_val: &["input", "output", "error"],
-            stop: true,
-            ..Syn::default()
-        },
-        _ => Syn {
-            stop: true,
-            ..Syn::default()
-        },
-    };
-    let p = parse(args, &syn)?;
-    if name == "time" {
-        for f in p.vals(&["-o", "--output"]) {
-            out.write(f);
-        }
+/// GNU parallel: the words before `:::` make the command, and each input is added to it.
+fn parallel(args: &[String], p: &Parsed, out: &mut Out) -> Option<bool> {
+    for f in p.vals(&["-a", "--arg-file"]) {
+        out.read(f);
     }
-    // timeout takes DURATION before the command.
-    let skip = usize::from(name == "timeout");
-    if p.operands.len() > skip {
-        out.inner(&p.operands[skip..]);
+    for f in p.vals(&["--joblog"]) {
+        out.write(f);
     }
-    Some(())
+    let is_input = |a: &String| matches!(a.as_str(), ":::" | "::::" | ":::+" | "::::+");
+    // With `--`, moreutils parallel takes whole commands from the args.
+    if args.iter().take_while(|a| !is_input(a)).any(|a| a == "--") {
+        return None;
+    }
+    let cmd: Vec<_> = p
+        .operands
+        .iter()
+        .take_while(|a| !is_input(a))
+        .cloned()
+        .collect();
+    // No command: the inputs are the commands. `{= =}` holds perl code.
+    let text = cmd.join(" ");
+    let mut words = plain_words(&text, "{}").filter(|_| !text.contains("{="))?;
+    if !text.contains('{') {
+        words.push("{}".to_string());
+    }
+    let inner = run(&words, true);
+    out.items.extend(inner.items);
+    if inner.writer {
+        out.ask(format!(
+            "parallel {}: paths come from input",
+            base(&words[0])
+        ));
+    }
+    out.writer |= inner.writer;
+    out.destructive |= inner.destructive;
+    Some(true)
 }
 
 fn xargs(args: &[String], out: &mut Out) -> Option<()> {

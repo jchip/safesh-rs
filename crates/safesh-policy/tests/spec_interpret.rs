@@ -12,6 +12,11 @@ fn run(p: &str) -> Item {
     Item::Run(p.to_string())
 }
 
+/// A starter whose command has its own items.
+fn st(p: &str) -> Item {
+    Item::Starter(p.to_string())
+}
+
 fn w(p: &str) -> Item {
     Item::Path {
         path: p.to_string(),
@@ -1022,7 +1027,7 @@ fn find_exec_unterminated_asks() {
 fn find_exec_nested_wrapper() {
     assert_eq!(
         go(&["find", "d", "-exec", "env", "A=1", "rm", "{}", ";"]),
-        vec![run("find"), run("env"), run("rm"), d("d")]
+        vec![run("find"), st("env"), run("rm"), d("d")]
     );
 }
 
@@ -1201,15 +1206,15 @@ fn git_other_subcommands_run_only() {
 fn env_strips_assignments_and_flags() {
     assert_eq!(
         go(&["env", "A=1", "B=2", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "-i", "A=1", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "-", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
 }
 
@@ -1218,11 +1223,11 @@ fn env_unset_value() {
     // env -u NAME removes NAME from the environment.
     assert_eq!(
         go(&["env", "-u", "HOME", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["env", "--unset=HOME", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
 }
 
@@ -1231,7 +1236,7 @@ fn env_chdir_rebases_relative_paths() {
     // GNU env -C DIR runs the command in DIR.
     assert_eq!(
         go(&["env", "-C", "d", "rm", "x", "/abs"]),
-        vec![run("env"), run("rm"), d("d/x"), d("/abs")]
+        vec![st("env"), run("rm"), d("d/x"), d("/abs")]
     );
 }
 
@@ -1239,7 +1244,7 @@ fn env_chdir_rebases_relative_paths() {
 fn env_dash_s_asks() {
     assert_eq!(
         go(&["env", "-S", "rm x"]),
-        vec![run("env"), ask("env: cannot read its arguments")]
+        vec![st("env"), ask("env: cannot read its arguments")]
     );
 }
 
@@ -1253,7 +1258,7 @@ fn env_without_command() {
 fn env_double_dash() {
     assert_eq!(
         go(&["env", "--", "rm", "x"]),
-        vec![run("env"), run("rm"), d("x")]
+        vec![st("env"), run("rm"), d("x")]
     );
 }
 
@@ -1262,11 +1267,11 @@ fn wrapped_safesh_asks() {
     let asks = ask("safesh started by another program");
     assert_eq!(
         go(&["env", "HOME=/x", "safesh", "shell"]),
-        vec![run("env"), run("safesh"), asks.clone()]
+        vec![st("env"), run("safesh"), asks.clone()]
     );
     assert_eq!(
         go(&["nice", "/opt/bin/safesh", "run"]),
-        vec![run("nice"), run("/opt/bin/safesh"), asks]
+        vec![st("nice"), run("/opt/bin/safesh"), asks]
     );
     assert_eq!(go(&["safesh", "retry"]), vec![run("safesh")]);
 }
@@ -1276,24 +1281,24 @@ fn nice_adjustment() {
     // nice -n N sets the niceness; `-10` legacy form is a flag cluster.
     assert_eq!(
         go(&["nice", "-n", "5", "rm", "x"]),
-        vec![run("nice"), run("rm"), d("x")]
+        vec![st("nice"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "--adjustment=5", "rm", "x"]),
-        vec![run("nice"), run("rm"), d("x")]
+        vec![st("nice"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "-10", "rm", "x"]),
-        vec![run("nice"), run("rm"), d("x")]
+        vec![st("nice"), run("rm"), d("x")]
     );
-    assert_eq!(go(&["nice", "ls"]), vec![run("nice"), run("ls")]);
+    assert_eq!(go(&["nice", "ls"]), vec![st("nice"), run("ls")]);
 }
 
 #[test]
 fn nohup_wraps() {
     assert_eq!(
         go(&["nohup", "rm", "-rf", "x"]),
-        vec![run("nohup"), run("rm"), d("x")]
+        vec![st("nohup"), run("rm"), d("x")]
     );
 }
 
@@ -1301,7 +1306,7 @@ fn nohup_wraps() {
 fn time_wraps() {
     assert_eq!(
         go(&["time", "-p", "rm", "x"]),
-        vec![run("time"), run("rm"), d("x")]
+        vec![st("time"), run("rm"), d("x")]
     );
 }
 
@@ -1310,7 +1315,7 @@ fn time_output_file_is_a_write() {
     // /usr/bin/time -o FILE writes the report to FILE.
     assert_eq!(
         go(&["time", "-o", "t.txt", "ls"]),
-        vec![run("time"), w("t.txt"), run("ls")]
+        vec![st("time"), w("t.txt"), run("ls")]
     );
 }
 
@@ -1319,15 +1324,15 @@ fn timeout_options_then_duration() {
     // timeout [OPTION] DURATION COMMAND; -k and -s take values.
     assert_eq!(
         go(&["timeout", "5", "rm", "x"]),
-        vec![run("timeout"), run("rm"), d("x")]
+        vec![st("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["timeout", "-k", "2", "-s", "KILL", "5", "rm", "x"]),
-        vec![run("timeout"), run("rm"), d("x")]
+        vec![st("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["timeout", "--signal=KILL", "--foreground", "5s", "rm", "x"]),
-        vec![run("timeout"), run("rm"), d("x")]
+        vec![st("timeout"), run("rm"), d("x")]
     );
 }
 
@@ -1341,15 +1346,15 @@ fn stdbuf_modes() {
     // stdbuf -i/-o/-e MODE; attached and long forms.
     assert_eq!(
         go(&["stdbuf", "-o", "L", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), d("x")]
+        vec![st("stdbuf"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["stdbuf", "-oL", "-eL", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), d("x")]
+        vec![st("stdbuf"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["stdbuf", "--output=0", "-i", "0", "rm", "x"]),
-        vec![run("stdbuf"), run("rm"), d("x")]
+        vec![st("stdbuf"), run("rm"), d("x")]
     );
 }
 
@@ -1364,14 +1369,14 @@ fn command_and_builtin_prefixes_are_not_wrappers() {
 fn nested_wrappers() {
     assert_eq!(
         go(&["env", "FOO=1", "timeout", "5", "rm", "-rf", "x"]),
-        vec![run("env"), run("timeout"), run("rm"), d("x")]
+        vec![st("env"), st("timeout"), run("rm"), d("x")]
     );
     assert_eq!(
         go(&["nice", "nohup", "env", "A=1", "mv", "a", "b"]),
         vec![
-            run("nice"),
-            run("nohup"),
-            run("env"),
+            st("nice"),
+            st("nohup"),
+            st("env"),
             run("mv"),
             d("a"),
             w("b")
@@ -1384,7 +1389,7 @@ fn wrapper_around_shell_gets_a_run_check() {
     // `env` execs bash outside safesh, so the shell itself must be allowed.
     assert_eq!(
         go(&["env", "A=1", "bash", "s.sh"]),
-        vec![run("env"), run("bash"), r("s.sh")]
+        vec![st("env"), run("bash"), r("s.sh")]
     );
 }
 
@@ -1488,7 +1493,7 @@ fn xargs_through_wrapper() {
         go(&["xargs", "env", "A=1", "rm"]),
         vec![
             run("xargs"),
-            run("env"),
+            st("env"),
             run("rm"),
             ask("xargs env: paths come from input")
         ]
@@ -1674,11 +1679,11 @@ fn interpreter_without_script_is_a_plain_run() {
 fn wrapped_interpreter_keeps_its_script() {
     assert_eq!(
         go(&["env", "-C", "sub", "node", "a.js"]),
-        [run("env"), script("node", "sub/a.js")]
+        [st("env"), script("node", "sub/a.js")]
     );
     assert_eq!(
         go(&["timeout", "5", "node", "a.js"]),
-        [run("timeout"), script("node", "a.js")]
+        [st("timeout"), script("node", "a.js")]
     );
 }
 
