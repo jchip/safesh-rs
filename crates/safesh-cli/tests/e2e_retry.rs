@@ -61,6 +61,58 @@ fn retry_always_global_persists_to_global_config() {
     assert_eq!(e.hook("foobarbaz").decision(), "allow");
 }
 
+/// `xargs` is an allowed command, so only the "paths come from input" ask blocks this. A grant
+/// of the name `xargs` alone can't clear that ask.
+#[test]
+fn retry_once_clears_an_ask_for_this_run_only() {
+    let e = Env::new();
+    e.write("f", "x");
+    let h = e.hook("echo f | xargs rm");
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=1"]);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(!e.proj.join("f").exists());
+    assert_ne!(e.hook("echo f | xargs rm").decision(), "allow");
+}
+
+/// The grant is for the commands the prompt showed. One the pre-check could not read, because
+/// its arguments are only known at runtime, still asks.
+#[test]
+fn retry_once_does_not_clear_another_commands_ask() {
+    let e = Env::new();
+    e.write("f", "x");
+    e.write("g", "x");
+    let h = e.hook("echo f | xargs rm; o=$(echo -f); echo g | xargs rm $o");
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=1"]);
+    assert_ne!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("BLOCKED"), "{}", r.stderr);
+    assert!(!e.proj.join("f").exists());
+    assert!(e.proj.join("g").exists());
+}
+
+#[test]
+fn retry_once_clears_an_ask_rule() {
+    let e = Env::new();
+    e.write_global_config(r#"{"rules":[{"match":["touch","ruled"],"action":"ask"}]}"#);
+    let h = e.hook("touch ruled");
+    assert!(h.reason().contains("BLOCKED"), "{}", h.reason());
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=1"]);
+    assert_eq!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(e.proj.join("ruled").exists());
+}
+
+/// An approval clears asks only. A rule that denies the command by the time it runs still wins.
+#[test]
+fn retry_once_does_not_clear_a_deny_rule() {
+    let e = Env::new();
+    e.write("f", "x");
+    let h = e.hook("echo f | xargs rm");
+    e.write_global_config(r#"{"rules":[{"match":["xargs","rm"],"action":"deny"}]}"#);
+    let r = e.run_safesh(&["retry", &format!("--id={}", h.pending_id()), "--choice=1"]);
+    assert_ne!(r.code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("denied by a rule"), "{}", r.stderr);
+    assert!(e.proj.join("f").exists());
+}
+
 #[test]
 fn retry_rejects_bad_choice() {
     let e = Env::new();

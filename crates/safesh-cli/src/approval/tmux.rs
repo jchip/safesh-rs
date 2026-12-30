@@ -67,12 +67,10 @@ fn popup_can_show(tmux: &Path, pane: &str) -> bool {
 /// The agent's pane as `session:window (name)`. The popup shows on whatever window the user is
 /// viewing, so this says which agent asks.
 pub fn location(env: &Env) -> Option<String> {
-    let (Some(_), Some(pane), Some(tmux)) =
-        (env.var("TMUX"), env.var("TMUX_PANE"), env.find_bin("tmux"))
-    else {
-        return None;
-    };
-    let mut cmd = Command::new(tmux);
+    let pane = env.var("TMUX_PANE")?;
+    let mut cmd = Command::new(env.find_bin("tmux")?);
+    // A nested shell can change TMUX. Look up the pane on the server it came from.
+    cmd.env("TMUX", env.var("TMUX")?);
     cmd.args([
         "display-message",
         "-p",
@@ -82,7 +80,8 @@ pub fn location(env: &Env) -> Option<String> {
     ]);
     let out = proc::run(cmd, Instant::now() + Duration::from_secs(2))?;
     let out = out.trim();
-    (!out.is_empty()).then(|| out.to_string())
+    // For a missing pane tmux can exit successfully with all three fields empty.
+    (!out.is_empty() && out != ": ()").then(|| out.to_string())
 }
 
 /// `display-popup -T` (popup title) came in tmux 3.3. Versions look like `3.4`, `3.3a`,
@@ -174,9 +173,17 @@ mod tests {
         );
         assert_eq!(loc("#!/bin/sh\nexit 1\n"), None);
         assert_eq!(loc("#!/bin/sh\necho\n"), None);
+        assert_eq!(loc("#!/bin/sh\necho ': ()'\n"), None);
         let (mut e, _d) = env("#!/bin/sh\necho 'work:2 (claude)'\n");
         e.vars.remove("TMUX_PANE");
         assert_eq!(location(&e), None);
+    }
+
+    #[test]
+    fn location_uses_the_captured_server() {
+        let (e, _dir) =
+            env("#!/bin/sh\n[ \"$TMUX\" = /tmp/tmux-1/default,1,0 ] && echo 'work:0 (test)'\n");
+        assert_eq!(location(&e).as_deref(), Some("work:0 (test)"));
     }
 
     #[test]

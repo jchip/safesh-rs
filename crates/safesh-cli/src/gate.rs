@@ -20,7 +20,7 @@ use safesh_policy::state::pending::{
 use crate::approval::once::OnceGrant;
 use crate::approval::{self, Choice, Request};
 use crate::context::Context;
-use crate::evaluate::{ask_reason, exec_problems};
+use crate::evaluate::{exec_problems, is_ask};
 use crate::retry::{Scope, save_command_grant, save_path_grant};
 use crate::{messages, trace};
 use serde_json::json;
@@ -52,7 +52,8 @@ struct Ask {
     kind: PendingKind,
     request: Request,
     destructive: bool,
-    asks: Vec<String>,
+    /// See `PendingCommand::argvs`.
+    argvs: Vec<Vec<String>>,
 }
 
 /// Most prompts for one exec or open. An exec can need a command grant, then a path grant.
@@ -94,7 +95,7 @@ impl PolicyGate {
         argv: &[String],
         cwd: &Path,
         reasons: &[String],
-        asks: Vec<String>,
+        argvs: Vec<Vec<String>>,
     ) -> Block {
         let Some(script) = &self.script_id else {
             return Block::text(messages::denied(&commands.join(", "), reasons));
@@ -104,7 +105,7 @@ impl PolicyGate {
             id: generate_pending_id(),
             script_hash: script.clone(),
             commands: commands.to_vec(),
-            asks: asks.clone(),
+            argvs: argvs.clone(),
             cwd: cwd.to_string_lossy().into_owned(),
             project_dir: Some(ctx.project_dir.to_string_lossy().into_owned()),
             timeout: None,
@@ -123,7 +124,7 @@ impl PolicyGate {
                         command: Some(argv.join(" ")),
                     },
                     destructive: is_destructive(argv),
-                    asks,
+                    argvs,
                 })),
             },
             Err(e) => Block::text(messages::denied(
@@ -177,7 +178,7 @@ impl PolicyGate {
                         command: argv.map(|a| a.join(" ")),
                     },
                     destructive: argv.is_some_and(is_destructive),
-                    asks: Vec::new(),
+                    argvs: Vec::new(),
                 })),
             },
             Err(e) => Block::text(messages::denied(
@@ -274,7 +275,7 @@ impl PolicyGate {
         };
         let session = ctx.session_id.as_deref();
         let mut grant = OnceGrant {
-            asks: ask.asks.clone(),
+            argvs: ask.argvs.clone(),
             ..OnceGrant::default()
         };
         let saved = match &ask.request {
@@ -332,7 +333,7 @@ impl PolicyGate {
             req.cwd.join(req.program)
         };
         let found = exec_problems(&self.ctx(), &req.argv, Some(&program), req.cwd);
-        let asks: Vec<String> = found.iter().filter_map(ask_reason).collect();
+        let has_ask = found.iter().any(is_ask);
         let problems: Vec<Problem> = found.into_iter().map(|(_, p)| p).collect();
         if problems.is_empty() {
             return Ok(());
@@ -381,7 +382,12 @@ impl PolicyGate {
         if commands.is_empty() {
             commands.push(argv0);
         }
-        Err(self.block_command(&commands, &req.argv, req.cwd, &reasons, asks))
+        let asked = if has_ask {
+            vec![req.argv.clone()]
+        } else {
+            Vec::new()
+        };
+        Err(self.block_command(&commands, &req.argv, req.cwd, &reasons, asked))
     }
 
     fn decide_open(&self, path: &Path, access: Access) -> Result<(), Block> {
@@ -565,7 +571,7 @@ mod tests {
                             command: Some(name),
                         },
                         destructive: false,
-                        asks: Vec::new(),
+                        argvs: Vec::new(),
                     };
                     barrier.wait();
                     gate.answered(&ask, Choice::Once).unwrap();

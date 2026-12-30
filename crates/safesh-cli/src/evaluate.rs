@@ -16,6 +16,8 @@ pub struct Evaluation {
     pub analysis: Analysis,
     /// Problems in source order, each with the exec or open it came from.
     pub problems: Vec<(String, Problem)>,
+    /// Full argvs of the execs with an ask.
+    pub argvs: Vec<Vec<String>>,
     /// An exec with a problem deletes or wipes data.
     pub destructive: bool,
 }
@@ -62,15 +64,15 @@ fn known(w: &Word) -> Option<&str> {
     }
 }
 
-/// The reason of a problem that no list can clear. Approving it covers this run only.
-pub fn ask_reason((what, p): &(String, Problem)) -> Option<String> {
-    match p {
-        Problem::Ask(r) => Some(r.clone()),
-        Problem::Rule {
-            action: RuleAction::Ask,
-        } => Some(format!("{what} matches an ask rule")),
-        _ => None,
-    }
+/// Whether no list can clear this problem. Approving it covers this exact argv in this run.
+pub fn is_ask((_, p): &(String, Problem)) -> bool {
+    matches!(
+        p,
+        Problem::Ask(_)
+            | Problem::Rule {
+                action: RuleAction::Ask,
+            }
+    )
 }
 
 /// What stops an exec, each with the command it came from. This includes shell text in its
@@ -104,7 +106,9 @@ pub fn exec_problems(
             (TextKind::Typed, ev) => found.extend(typed_problems(ctx, &name, &t.text, &dir, ev)),
         }
     }
-    found.retain(|f| ask_reason(f).is_none_or(|r| !ctx.config.once_asks.contains(&r)));
+    if ctx.config.once_argvs.iter().any(|a| a == argv) {
+        found.retain(|f| !is_ask(f));
+    }
     found
 }
 
@@ -185,6 +189,7 @@ fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, St
     };
     let analysis = analyze(script, &opts).map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
+    let mut argvs = Vec::new();
     let mut destructive = false;
 
     for exec in &analysis.execs {
@@ -201,7 +206,11 @@ fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, St
             .map(|w| known(w).map(str::to_string))
             .collect();
         let found = match argv {
-            Some(argv) => exec_problems(ctx, &argv, None, cwd),
+            Some(argv) => {
+                let found = exec_problems(ctx, &argv, None, cwd);
+                argvs.extend(found.iter().any(is_ask).then_some(argv));
+                found
+            }
             // Some arguments are unknown: check the program now, its paths at runtime.
             None => match ctx.policy.check_run(name, cwd) {
                 d if d.is_allow() => Vec::new(),
@@ -220,7 +229,7 @@ fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, St
 
     // Pipeline-shaped rules such as `curl ** | sh` need the whole pipeline.
     for stages in &analysis.pipelines {
-        let argvs: Option<Vec<Vec<String>>> = stages
+        let stages: Option<Vec<Vec<String>>> = stages
             .iter()
             .map(|&i| {
                 let exec = analysis.execs.get(i)?;
@@ -230,11 +239,11 @@ fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, St
                     .collect()
             })
             .collect();
-        let Some(argvs) = argvs else { continue };
+        let Some(stages) = stages else { continue };
         if let Some(action @ (RuleAction::Ask | RuleAction::Deny)) =
-            ctx.policy.check_pipeline(&argvs)
+            ctx.policy.check_pipeline(&stages)
         {
-            let what = argvs
+            let what = stages
                 .iter()
                 .filter_map(|a| a.first().cloned())
                 .collect::<Vec<_>>()
@@ -271,6 +280,7 @@ fn evaluate_in(ctx: &Context, script: &str, cwd: &Path) -> Result<Evaluation, St
     Ok(Evaluation {
         analysis,
         problems,
+        argvs,
         destructive,
     })
 }
