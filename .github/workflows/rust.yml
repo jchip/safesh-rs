@@ -44,8 +44,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            runner: xcode-27 # GitHub's label for its macOS 27 arm64 image
+          # Off: GitHub often has no free macOS machine, which fails the run. Test on a Mac locally.
+          # - name: macos-arm64
+          #   runner: xcode-27 # GitHub's label for its macOS 27 arm64 image
           - name: linux-x86_64
             runner: ubuntu-24.04
           - name: linux-arm64
