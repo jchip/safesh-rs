@@ -35,10 +35,10 @@ pub use safesh_approval::{
 use safesh_policy::config::Sound;
 use safesh_policy::host::host_var_str;
 
-/// See `Prompt::tmux`.
+/// `Prompt::tmux` and `Prompt::pane`.
 #[must_use]
-pub fn tmux_location(env: &Env) -> Option<String> {
-    tmux::location(env)
+pub fn tmux_place(env: &Env) -> (Option<String>, Option<String>) {
+    tmux::place(env).unzip()
 }
 
 /// The env vars channels look at, captured once.
@@ -58,6 +58,9 @@ pub struct Env {
     pub bin_dirs: Vec<PathBuf>,
     /// A desktop of this user is on screen, so a dialog can be seen. Only the GUI channel reads it.
     pub desktop: bool,
+    /// The plain `TMUX_PANE`. It differs from the pinned one when an agent opened this pane and
+    /// started another agent in it. A script can fake it, so it is only compared.
+    pub own_pane: Option<String>,
 }
 
 impl Env {
@@ -105,6 +108,7 @@ impl Env {
             state_dir: state_dir.to_path_buf(),
             bin_dirs: Self::bin_dirs(),
             desktop,
+            own_pane: std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty()),
         }
     }
 
@@ -510,14 +514,16 @@ pub fn cli_ask(
         // Fake dialogs need no real desktop.
         env.desktop = true;
     }
+    let (tmux, pane) = tmux_place(&env);
     let prompt = Prompt {
         id: id.to_string(),
         cwd: std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         request,
-        tmux: tmux::location(&env),
+        tmux,
         session: None,
+        pane,
         destructive: false,
     };
     // Like the hook: a kill takes the prompt off every channel first.
@@ -665,6 +671,7 @@ mod fanout_tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         }
     }

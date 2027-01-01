@@ -1500,6 +1500,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         };
 
@@ -1585,6 +1586,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         };
         let choice = with_test_env(env.clone(), || {
@@ -1617,6 +1619,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         }
     }
@@ -1652,6 +1655,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         };
         for c in command.request.choices() {

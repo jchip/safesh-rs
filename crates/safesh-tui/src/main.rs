@@ -110,7 +110,7 @@ impl App {
             match e {
                 sock::Event::Arrived(a) => {
                     self.sock.retain(|s| s.file.prompt.id != a.file.prompt.id);
-                    self.sock.push(a);
+                    self.sock.push(*a);
                 }
                 sock::Event::Gone(id) => self.sock.retain(|s| s.file.prompt.id != id),
             }

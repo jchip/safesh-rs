@@ -64,24 +64,43 @@ fn popup_can_show(tmux: &Path, pane: &str) -> bool {
     })
 }
 
-/// The agent's pane as `session:window (name)`. The popup shows on whatever window the user is
-/// viewing, so this says which agent asks.
-pub fn location(env: &Env) -> Option<String> {
+/// The agent's pane: its name for `Prompt::tmux`, and its key for `Prompt::pane`.
+///
+/// The name is `session:window (name)`, or `session:window.pane (name)` in a split window. The
+/// popup shows on whatever window the user is viewing, so this says which agent asks. An
+/// automatic window name follows the running program, so the pane's directory name stands in.
+///
+/// `None` when the env names a pane the agent isn't in, such as the one that started it, or one
+/// of a tmux server that is gone.
+pub fn place(env: &Env) -> Option<(String, String)> {
     let pane = env.var("TMUX_PANE")?;
+    if env.own_pane.as_deref().is_some_and(|own| own != pane) {
+        return None;
+    }
+    // `socket,server-pid,session`. Pane ids are unique only within one server.
+    let tmux = env.var("TMUX")?;
+    let (server, _session) = tmux.rsplit_once(',')?;
+    let (_socket, pid) = server.rsplit_once(',')?;
     let mut cmd = Command::new(env.find_bin("tmux")?);
     // A nested shell can change TMUX. Look up the pane on the server it came from.
-    cmd.env("TMUX", env.var("TMUX")?);
+    cmd.env("TMUX", tmux);
     cmd.args([
         "display-message",
         "-p",
         "-t",
         pane,
-        "#{session_name}:#{window_index} (#{window_name})",
+        "#{pid} #{pane_id} \
+         #{session_name}:#{window_index}#{?#{==:#{window_panes},1},,.#{pane_index}} \
+         (#{?automatic-rename,#{b:pane_current_path},#{window_name}})",
     ]);
     let out = proc::run(cmd, Instant::now() + Duration::from_secs(2))?;
-    let out = out.trim();
-    // For a missing pane tmux can exit successfully with all three fields empty.
-    (!out.is_empty() && out != ": ()").then(|| out.to_string())
+    // tmux reads only the socket in TMUX, so a new server there answers for the old one. For a
+    // missing pane it can exit successfully with the pane fields empty.
+    let name = out.trim().strip_prefix(&format!("{pid} {pane} "))?;
+    Some((
+        name.replace(char::is_control, " "),
+        format!("{server} {pane}"),
+    ))
 }
 
 /// `display-popup -T` (popup title) came in tmux 3.3. Versions look like `3.4`, `3.3a`,
@@ -165,25 +184,42 @@ mod tests {
     }
 
     #[test]
-    fn location_names_session_and_window() {
-        let loc = |script: &str| location(&env(script).0);
+    fn place_names_the_pane_and_its_server() {
+        let name = |script: &str| place(&env(script).0).map(|(name, _)| name);
+        let (e, _d) = env("#!/bin/sh\necho '1 %1 work:2 (claude)'\n");
         assert_eq!(
-            loc("#!/bin/sh\necho 'work:2 (claude)'\n").as_deref(),
-            Some("work:2 (claude)")
+            place(&e),
+            Some(("work:2 (claude)".into(), "/tmp/tmux-1/default,1 %1".into()))
         );
-        assert_eq!(loc("#!/bin/sh\nexit 1\n"), None);
-        assert_eq!(loc("#!/bin/sh\necho\n"), None);
-        assert_eq!(loc("#!/bin/sh\necho ': ()'\n"), None);
-        let (mut e, _d) = env("#!/bin/sh\necho 'work:2 (claude)'\n");
-        e.vars.remove("TMUX_PANE");
-        assert_eq!(location(&e), None);
+        assert_eq!(
+            name("#!/bin/sh\nprintf '1 %%1 :odd:2 (a\\nb)\\n'\n").as_deref(),
+            Some(":odd:2 (a b)")
+        );
+        assert_eq!(name("#!/bin/sh\nexit 1\n"), None);
+        assert_eq!(name("#!/bin/sh\necho\n"), None);
+        // The pane is gone.
+        assert_eq!(name("#!/bin/sh\necho '1  :. ()'\n"), None);
+        // Another server took over the socket.
+        assert_eq!(name("#!/bin/sh\necho '7 %1 work:2 (claude)'\n"), None);
     }
 
     #[test]
-    fn location_uses_the_captured_server() {
-        let (e, _dir) =
-            env("#!/bin/sh\n[ \"$TMUX\" = /tmp/tmux-1/default,1,0 ] && echo 'work:0 (test)'\n");
-        assert_eq!(location(&e).as_deref(), Some("work:0 (test)"));
+    fn no_place_outside_tmux_or_in_another_pane() {
+        let script = "#!/bin/sh\necho '1 %1 work:2 (claude)'\n";
+        let (mut e, _d) = env(script);
+        e.own_pane = Some("%2".into());
+        assert_eq!(place(&e), None);
+        let (mut e, _d) = env(script);
+        e.vars.remove("TMUX_PANE");
+        assert_eq!(place(&e), None);
+    }
+
+    #[test]
+    fn place_uses_the_captured_server() {
+        let (e, _dir) = env(
+            "#!/bin/sh\n[ \"$TMUX\" = /tmp/tmux-1/default,1,0 ] && echo '1 %1 work:0 (test)'\n",
+        );
+        assert_eq!(place(&e).unwrap().0, "work:0 (test)");
     }
 
     #[test]

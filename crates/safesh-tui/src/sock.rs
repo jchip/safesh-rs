@@ -8,7 +8,7 @@ use safesh_approval::Choice;
 use safesh_approval::dash::PromptFile;
 
 pub enum Event {
-    Arrived(Arrival),
+    Arrived(Box<Arrival>),
     /// The prompt with this id is answered, given up by its hook, or past its deadline.
     Gone(String),
 }
@@ -95,7 +95,7 @@ mod unix {
             },
             reply: Reply(tx),
         };
-        if out.send(Event::Arrived(arrival)).is_err() {
+        if out.send(Event::Arrived(Box::new(arrival))).is_err() {
             return;
         }
         // The hook sends nothing more, so a read returns only when it hangs up.
@@ -146,6 +146,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                pane: None,
                 destructive: false,
             },
             deadline_ms,
@@ -158,7 +159,7 @@ mod tests {
 
     fn arrival(rx: &Receiver<Event>) -> Arrival {
         match rx.recv_timeout(WAIT) {
-            Ok(Event::Arrived(a)) => a,
+            Ok(Event::Arrived(a)) => *a,
             Ok(Event::Gone(id)) => panic!("expected an arrival, got gone {id}"),
             Err(e) => panic!("expected an arrival, got {e}"),
         }

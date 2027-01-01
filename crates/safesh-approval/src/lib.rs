@@ -46,9 +46,13 @@ pub struct Prompt {
     /// The agent's tmux pane as `session:window (name)`, so the user knows who is asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux: Option<String>,
-    /// The agent's session id. The app shows each session's prompts in its own tab.
+    /// The agent's session id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Names the agent's tmux pane for as long as the pane lives, unlike `tmux`, which changes
+    /// when windows move. The app gives each pane one tab, whatever sessions run in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
     /// The command deletes or wipes data, so auto drive must leave the prompt to the user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub destructive: bool,

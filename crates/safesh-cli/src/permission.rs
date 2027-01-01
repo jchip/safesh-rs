@@ -36,7 +36,7 @@ pub fn run(stdin: &str, budget: Duration) -> u8 {
     };
     let host = HostEnv::from_process();
     let env = approval::Env::from_process(&host.state_dir);
-    prompt.tmux = approval::tmux_location(&env);
+    (prompt.tmux, prompt.pane) = approval::tmux_place(&env);
     let cwd = Path::new(&prompt.cwd);
     let cfg = load_session_config(cwd, prompt.session.as_deref(), &host)
         .ok()
@@ -94,6 +94,7 @@ fn prompt(root: &Value) -> Option<Prompt> {
         },
         tmux: None,
         session: text("session_id"),
+        pane: None,
         destructive,
     })
 }

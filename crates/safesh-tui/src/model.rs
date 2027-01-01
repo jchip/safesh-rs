@@ -153,6 +153,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                pane: None,
                 destructive: false,
             },
             nonce: "n".into(),

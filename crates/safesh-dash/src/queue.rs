@@ -37,27 +37,32 @@ enum Pick {
     Done(u64),
 }
 
-/// One agent session's tab.
+/// The tab of one tmux pane, or of one agent session outside tmux.
 pub struct Tab {
     pub key: String,
     pub label: String,
     pub waiting: usize,
 }
 
-/// The tab a prompt goes in: its agent session, or `""` when the hook sent none.
+/// The tab a prompt goes in: its tmux pane, which outlives the agent sessions run in it. Outside
+/// tmux it is the agent session, or `""` when the hook sent none.
 #[must_use]
-pub fn session_key(p: &PromptFile) -> &str {
-    p.prompt.session.as_deref().unwrap_or("")
+pub fn tab_key(p: &PromptFile) -> &str {
+    let p = &p.prompt;
+    p.pane.as_deref().or(p.session.as_deref()).unwrap_or("")
 }
 
-fn add_session(sessions: &mut Vec<String>, key: &str) {
-    if !sessions.iter().any(|s| s == key) {
-        sessions.push(key.to_string());
+fn add_tab(keys: &mut Vec<String>, key: &str) {
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.to_string());
     }
 }
 
-/// The tmux pane or the directory name, then the start of the session id.
+/// The tmux pane's name. Without one, the directory name and the start of the session id.
 fn tab_label(p: &PromptFile) -> String {
+    if let (Some(_), Some(tmux)) = (&p.prompt.pane, &p.prompt.tmux) {
+        return tmux.clone();
+    }
     let Some(session) = &p.prompt.session else {
         return "Other".into();
     };
@@ -85,12 +90,12 @@ pub struct Queue {
     shown: Option<Pick>,
     shown_at: Instant,
     next_key: u64,
-    /// The session tab shown. `None` is the all-sessions view.
+    /// The key of the tab shown. `None` is the all-sessions view.
     pub tab: Option<String>,
     /// The prompt open on the review screen of the all-sessions view.
     reviewing: Option<String>,
-    /// Session keys in the order they first showed up.
-    sessions: Vec<String>,
+    /// Tab keys in the order they first showed up.
+    tab_keys: Vec<String>,
 }
 
 impl Queue {
@@ -105,22 +110,23 @@ impl Queue {
             next_key: 0,
             tab: None,
             reviewing: None,
-            sessions: Vec::new(),
+            tab_keys: Vec::new(),
         }
     }
 
     #[must_use]
     pub fn in_tab(&self, p: &PromptFile) -> bool {
-        self.tab.as_deref().is_none_or(|t| session_key(p) == t)
+        self.tab.as_deref().is_none_or(|t| tab_key(p) == t)
     }
 
-    /// Tabs of sessions that have a prompt waiting or in the history.
+    /// Tabs that have a prompt waiting or in the history.
     #[must_use]
     pub fn tabs(&self) -> Vec<Tab> {
-        self.sessions
+        let mut tabs: Vec<Tab> = self
+            .tab_keys
             .iter()
             .filter_map(|k| {
-                let mine = |p: &&PromptFile| session_key(p) == k;
+                let mine = |p: &&PromptFile| tab_key(p) == k;
                 let latest = self
                     .items
                     .iter()
@@ -133,10 +139,20 @@ impl Queue {
                     waiting: self.items.iter().filter(mine).count(),
                 })
             })
-            .collect()
+            .collect();
+        // A closed window's number and name can be used again. The pane id tells them apart.
+        let labels: Vec<String> = tabs.iter().map(|t| t.label.clone()).collect();
+        for t in &mut tabs {
+            if labels.iter().filter(|l| **l == t.label).count() > 1
+                && let Some((_, pane)) = t.key.rsplit_once(' ')
+            {
+                t.label = format!("{} · {pane}", t.label);
+            }
+        }
+        tabs
     }
 
-    /// Shows one session's prompts, or the all-sessions view with `None`.
+    /// Shows one tab's prompts, or the all-sessions view with `None`.
     pub fn set_tab(&mut self, tab: Option<String>, now: Instant) {
         self.tab = tab;
         self.picked = None;
@@ -144,14 +160,21 @@ impl Queue {
         self.sync(now);
     }
 
-    /// Closes an idle session tab and drops its history. Does nothing while prompts still wait in
-    /// that session; if a new prompt arrives for it later, the tab comes back.
+    /// Closes every tab with nothing waiting, and drops their history.
+    pub fn close_idle(&mut self, now: Instant) {
+        for t in self.tabs() {
+            self.close_tab(&t.key, now);
+        }
+    }
+
+    /// Closes an idle tab and drops its history. Does nothing while prompts still wait in it; if
+    /// a new prompt arrives for it later, the tab comes back.
     pub fn close_tab(&mut self, key: &str, now: Instant) {
-        if self.items.iter().any(|p| session_key(p) == key) {
+        if self.items.iter().any(|p| tab_key(p) == key) {
             return;
         }
-        self.sessions.retain(|s| s != key);
-        self.history.retain(|d| session_key(&d.file) != key);
+        self.tab_keys.retain(|k| k != key);
+        self.history.retain(|d| tab_key(&d.file) != key);
         if self.tab.as_deref() == Some(key) {
             self.tab = None;
             self.picked = None;
@@ -160,12 +183,12 @@ impl Queue {
         self.sync(now);
     }
 
-    /// Waiting prompt ids of the all-sessions view, grouped by session as it lists them.
+    /// Waiting prompt ids of the all-sessions view, grouped by tab as it lists them.
     #[must_use]
     pub fn grouped(&self) -> Vec<&str> {
-        self.sessions
+        self.tab_keys
             .iter()
-            .flat_map(|k| self.items.iter().filter(move |p| session_key(p) == k))
+            .flat_map(|k| self.items.iter().filter(move |p| tab_key(p) == k))
             .map(|p| p.prompt.id.as_str())
             .collect()
     }
@@ -207,7 +230,7 @@ impl Queue {
             && !self.items.iter().any(|p| self.in_tab(p))
             && let Some(p) = self.items.first()
         {
-            self.tab = Some(session_key(p).to_string());
+            self.tab = Some(tab_key(p).to_string());
             self.picked = None;
         }
     }
@@ -291,7 +314,7 @@ impl Queue {
             }
         }
         for p in &self.items {
-            add_session(&mut self.sessions, session_key(p));
+            add_tab(&mut self.tab_keys, tab_key(p));
         }
         // A new prompt takes the screen from a past one, not from a waiting one the user picked.
         if arrived {
@@ -377,7 +400,7 @@ impl Queue {
     /// Puts a prompt that auto drive answered in the history, whether or not it was waiting.
     pub fn auto_answered(&mut self, file: PromptFile, now: Instant) {
         self.items.retain(|p| p.prompt.id != file.prompt.id);
-        add_session(&mut self.sessions, session_key(&file));
+        add_tab(&mut self.tab_keys, tab_key(&file));
         self.record(file, Outcome::Auto);
         self.sync(now);
     }
@@ -417,6 +440,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                pane: None,
                 destructive: false,
             },
             nonce: "n".into(),
@@ -612,6 +636,74 @@ mod tests {
         q.set_tab(None, t);
         assert_eq!(open_id(&q), None);
         assert_eq!(q.selected(), Some("a"));
+    }
+
+    /// A prompt from tmux pane `pane`, whose window is called `name`.
+    fn in_pane(id: &str, arrived_ms: u64, session: &str, pane: &str, name: &str) -> PromptFile {
+        let mut p = in_session(id, arrived_ms, session);
+        p.prompt.pane = Some(pane.into());
+        p.prompt.tmux = Some(name.into());
+        p
+    }
+
+    #[test]
+    fn sessions_of_one_pane_share_a_tab() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(vec![in_pane("a", 1, "s1", "srv %1", "0:5 (opus)")], t);
+        q.set_tab(Some("srv %1".into()), t);
+        q.answered(Choice::Once, t);
+        // The agent restarts in the same pane, and the window has moved.
+        q.set(
+            vec![
+                in_pane("b", 2, "s2", "srv %1", "0:6 (opus)"),
+                in_pane("c", 3, "s3", "srv %2", "0:7 (lead)"),
+            ],
+            t,
+        );
+        let tabs: Vec<_> = q.tabs().into_iter().map(|t| (t.label, t.waiting)).collect();
+        assert_eq!(
+            tabs,
+            [("0:6 (opus)".to_string(), 1), ("0:7 (lead)".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn panes_with_the_same_name_show_their_pane_id() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(
+            vec![
+                in_pane("a", 1, "s1", "srv %1", "0:5 (proj)"),
+                in_pane("b", 2, "s2", "srv %2", "0:5 (proj)"),
+                in_pane("c", 3, "s3", "srv %3", "0:6 (proj)"),
+            ],
+            t,
+        );
+        let labels: Vec<_> = q.tabs().into_iter().map(|t| t.label).collect();
+        assert_eq!(labels, ["0:5 (proj) · %1", "0:5 (proj) · %2", "0:6 (proj)"]);
+    }
+
+    #[test]
+    fn close_idle_keeps_tabs_with_waiting_prompts() {
+        let t = Instant::now();
+        let mut q = Queue::new(t);
+        q.set(
+            vec![
+                in_session("a", 1, "s1"),
+                in_session("b", 2, "s2"),
+                in_session("c", 3, "s3"),
+            ],
+            t,
+        );
+        q.set(vec![in_session("b", 2, "s2")], t);
+        q.set_tab(Some("s1".into()), t);
+        q.close_idle(t);
+        let keys: Vec<_> = q.tabs().into_iter().map(|t| t.key).collect();
+        assert_eq!(keys, ["s2"]);
+        assert!(q.history.is_empty());
+        assert_eq!(q.tab, None, "the tab shown was closed");
+        assert_eq!(q.items.len(), 1);
     }
 
     #[test]

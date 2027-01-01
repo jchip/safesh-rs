@@ -39,7 +39,7 @@ use safesh_policy::config::{Config, Sound, get_global_config_json_path};
 use safesh_policy::host::HostEnv;
 use safesh_policy::state::pending::PathOperation;
 
-use queue::{Done, Outcome, Queue, Shown, session_key};
+use queue::{Done, Outcome, Queue, Shown, tab_key};
 
 const POLL: Duration = Duration::from_millis(200);
 const CHIME_EVERY: Duration = Duration::from_secs(5);
@@ -245,9 +245,10 @@ enum Message {
     Tick,
     Pick(String),
     PickDone(u64),
-    /// Shows one session's tab, or the all-sessions view with `None`.
+    /// Shows one tab, or the all-sessions view with `None`.
     Tab(Option<String>),
     CloseTab(String),
+    CloseIdle,
     DismissAlert,
     ToggleAuto,
     Review(String),
@@ -347,7 +348,7 @@ impl App {
             }
             Message::Sock(sock::Event::Arrived(a)) => {
                 self.sock.retain(|s| s.file.prompt.id != a.file.prompt.id);
-                self.sock.push(a);
+                self.sock.push(*a);
                 return self.tick(now);
             }
             Message::Sock(sock::Event::Gone(id)) => {
@@ -377,6 +378,10 @@ impl App {
             Message::CloseTab(key) => {
                 self.acknowledge();
                 self.queue.close_tab(&key, now);
+            }
+            Message::CloseIdle => {
+                self.acknowledge();
+                self.queue.close_idle(now);
             }
             Message::Review(id) => {
                 self.acknowledge();
@@ -651,8 +656,9 @@ impl App {
             .into()
     }
 
-    /// "All sessions", then one tab per session, each with its count of waiting prompts.
-    /// Idle session tabs (0 waiting) show a close button. The auto drive switch is on the right.
+    /// "All sessions", then one tab per tmux pane or session, each with its count of waiting
+    /// prompts. Idle tabs (0 waiting) show a close button. On the right are the button that
+    /// closes all idle tabs and the auto drive switch.
     fn tab_bar(&self) -> Element<'_, Message> {
         let all = tab_button(
             "All sessions".into(),
@@ -660,7 +666,9 @@ impl App {
             self.queue.tab.is_none(),
             Message::Tab(None),
         );
-        let tabs = self.queue.tabs().into_iter().map(|t| {
+        let tabs = self.queue.tabs();
+        let idle = tabs.iter().filter(|t| t.waiting == 0).count();
+        let tabs = tabs.into_iter().map(|t| {
             let selected = self.queue.tab.as_deref() == Some(t.key.as_str());
             if t.waiting == 0 {
                 closeable_tab(t.label, selected, t.key)
@@ -676,7 +684,9 @@ impl App {
             ))
             .width(Fill);
         container(
-            row![tabs, auto_button(self.auto)]
+            row![tabs]
+                .push((idle > 0).then(|| close_idle_button(idle)))
+                .push(auto_button(self.auto))
                 .spacing(8)
                 .padding(Padding::ZERO.right(10.0))
                 .align_y(Center),
@@ -693,7 +703,7 @@ impl App {
         .into()
     }
 
-    /// The all-sessions view: each session with its waiting prompts. Nothing answers here.
+    /// The all-sessions view: each tab with its waiting prompts. Nothing answers here.
     fn overview(&self) -> Element<'_, Message> {
         let groups: Vec<_> = self
             .queue
@@ -711,7 +721,7 @@ impl App {
                 .queue
                 .items
                 .iter()
-                .filter(|p| session_key(p) == t.key)
+                .filter(|p| tab_key(p) == t.key)
                 .map(|p| {
                     let sub = self.waiting_note(p, &p.prompt.cwd);
                     let id = &p.prompt.id;
@@ -1029,7 +1039,7 @@ fn tab_button<'a>(
         .into()
 }
 
-/// An idle session tab: clicking the label opens it, and `×` closes it and clears its history.
+/// An idle tab: clicking the label opens it, and `×` closes it and clears its history.
 fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, Message> {
     let open = button(text(label).size(13))
         .padding(Padding {
@@ -1091,6 +1101,15 @@ fn closeable_tab<'a>(label: String, selected: bool, key: String) -> Element<'a, 
                 ..container::Style::default()
             }
         })
+        .into()
+}
+
+/// Closes every idle tab at once, and clears their history.
+fn close_idle_button<'a>(idle: usize) -> Element<'a, Message> {
+    button(text(format!("Close idle ({idle})")).size(13))
+        .padding([5, 12])
+        .style(quiet_button)
+        .on_press(Message::CloseIdle)
         .into()
 }
 
@@ -1494,6 +1513,7 @@ mod tests {
             request,
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         };
         dash::write_prompt(dir, dash::App::Dash, &prompt, dash::now_ms() + 60_000).unwrap()
@@ -1575,6 +1595,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: true,
         };
         let nonce =

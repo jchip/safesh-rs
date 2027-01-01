@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const FAKE_TMUX: &str = r#"#!/bin/sh
 if [ "$1" = "display-message" ]; then
-  case "$*" in *session_name*) echo 'work:2 (claude)' ;; *) echo 1 3.8 ;; esac
+  case "$*" in *session_name*) echo '1 %1 work:2 (claude)' ;; *) echo 1 3.8 ;; esac
   exit 0
 fi
 for a in "$@"; do

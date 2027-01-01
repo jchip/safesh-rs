@@ -310,6 +310,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         }
     }
@@ -373,6 +374,7 @@ mod tests {
             },
             tmux: None,
             session: None,
+            pane: None,
             destructive: false,
         };
         let s = screen(&p);

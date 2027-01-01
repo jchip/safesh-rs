@@ -23,7 +23,7 @@ const MAX_LINE: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Arrived(Arrival),
+    Arrived(Box<Arrival>),
     /// The prompt with this id is answered, given up by its hook, or past its deadline.
     Gone(String),
 }
@@ -119,7 +119,7 @@ async fn serve(conn: tokio::net::UnixStream, mut out: mpsc::Sender<Event>) {
         },
         reply: Reply::new(tx),
     };
-    if out.send(Event::Arrived(arrival)).await.is_err() {
+    if out.send(Event::Arrived(Box::new(arrival))).await.is_err() {
         return;
     }
     let mut more = [0u8; 1];
@@ -161,6 +161,7 @@ mod tests {
                 },
                 tmux: None,
                 session: None,
+                pane: None,
                 destructive: false,
             },
             deadline_ms: dash::now_ms() + 60_000,
@@ -173,7 +174,7 @@ mod tests {
 
     async fn arrival(rx: &mut mpsc::Receiver<Event>) -> Arrival {
         match rx.next().await {
-            Some(Event::Arrived(a)) => a,
+            Some(Event::Arrived(a)) => *a,
             other => panic!("expected an arrival, got {other:?}"),
         }
     }
@@ -210,7 +211,7 @@ mod tests {
         let _ = app.update(crate::Message::ToggleAuto);
         let (hook, mut rx) = hook_sends("s3").await;
         let a = arrival(&mut rx).await;
-        let _ = app.update(crate::Message::Sock(Event::Arrived(a)));
+        let _ = app.update(crate::Message::Sock(Event::Arrived(Box::new(a))));
         let _ = app.tick(std::time::Instant::now() + crate::AUTO_WAIT);
 
         let mut line = String::new();

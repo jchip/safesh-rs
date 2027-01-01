@@ -230,12 +230,14 @@ struct Ask {
 
 fn ask_user(ctx: &Context, ask: &Ask, destructive: bool, budget: Duration) -> Option<Choice> {
     let env = approval::Env::from_process(&ctx.host.state_dir);
+    let (tmux, pane) = approval::tmux_place(&env);
     let prompt = approval::Prompt {
         id: ask.pending_id.clone(),
         cwd: ctx.base_cwd.to_string_lossy().into_owned(),
         request: ask.request.clone(),
-        tmux: approval::tmux_location(&env),
+        tmux,
         session: ctx.session_id.clone(),
+        pane,
         destructive,
     };
     let timing = approval::Timing {
